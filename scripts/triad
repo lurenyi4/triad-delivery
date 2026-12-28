@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Thin stateful CLI facade for triad-delivery.
+
+Persists per-task paths and hashes in $LEDGER_DIR/state.json (strictly outside
+$WORKTREE_DIR and never exposed to reviewers) so the Main Controller only passes
+--ledger "$LEDGER_DIR" across stateless shell turns.
+"""
+
+import argparse
+import hashlib
+import importlib
+import json
+import os
+import re
+import sys
+import types
+
+sys.dont_write_bytecode = True
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+LIB_DIR = os.path.join(SCRIPT_DIR, "lib")
+
+
+def _load_local_pkg(lib_dir):
+    real_lib = os.path.realpath(lib_dir)
+    pkg = f"_triad_lib_{hashlib.sha256(os.fsencode(real_lib)).hexdigest()[:12]}"
+    if pkg not in sys.modules:
+        mod = types.ModuleType(pkg)
+        mod.__path__ = [real_lib]
+        mod.__package__ = pkg
+        sys.modules[pkg] = mod
+    return pkg
+
+
+_PKG = _load_local_pkg(LIB_DIR)
+_triad_state = importlib.import_module(f"{_PKG}.triad_state")
+_triad_verify = importlib.import_module(f"{_PKG}.triad_verify")
+_triad_review = importlib.import_module(f"{_PKG}.triad_review")
+_triad_brainstorm = importlib.import_module(f"{_PKG}.triad_brainstorm")
+_triad_cleanup = importlib.import_module(f"{_PKG}.triad_cleanup")
+_triad_ledger = importlib.import_module(f"{_PKG}.triad_ledger")
+_triad_escapes = importlib.import_module(f"{_PKG}.triad_escapes")
+_anti_anchor = importlib.import_module(f"{_PKG}.anti_anchor")
+_handoffs = importlib.import_module(f"{_PKG}.handoffs")
+cmd_cleanup, cmd_commit, safe_to_remove = _triad_cleanup.cmd_cleanup, _triad_cleanup.cmd_commit, _triad_cleanup.safe_to_remove
+cmd_audit_escapes = _triad_escapes.cmd_audit_escapes
+cmd_record_ledger = _triad_ledger.cmd_record_ledger
+cmd_stats = _triad_ledger.cmd_stats
+summarize_repo_history = _triad_ledger.summarize_repo_history
+cmd_prepare_brainstorm = _triad_brainstorm.cmd_prepare_brainstorm
+cmd_check_handoff = _triad_review.cmd_check_handoff
+cmd_next_gpt_cycle = _triad_review.cmd_next_gpt_cycle
+cmd_prepare_cr = _triad_review.cmd_prepare_cr
+cmd_verify_ro = _triad_review.cmd_verify_ro
+INIT_SH, active_e2e_policy, clean_git_env = _triad_state.INIT_SH, _triad_state.active_e2e_policy, _triad_state.clean_git_env
+emit_kv_or_json, fail, ledger_lock = _triad_state.emit_kv_or_json, _triad_state.fail, _triad_state.ledger_lock
+load_state, norm_rc, parse_kv_lines = _triad_state.load_state, _triad_state.norm_rc, _triad_state.parse_kv_lines
+path_inside, resolve_ledger, run_capture = _triad_state.path_inside, _triad_state.resolve_ledger, _triad_state.run_capture
+write_state_unlocked = _triad_state.write_state_unlocked
+cmd_hygiene, cmd_post_build, cmd_pre_build = _triad_verify.cmd_hygiene, _triad_verify.cmd_post_build, _triad_verify.cmd_pre_build
+cmd_snapshot_pre_fix, cmd_verify = _triad_verify.cmd_snapshot_pre_fix, _triad_verify.cmd_verify
+
+
+def _safe_subdir(real_repo, parts):
+    cur = real_repo
+    for part in parts:
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt) or not os.path.isdir(nxt):
+            return ""
+        cur = nxt
+    return cur if path_inside(cur, real_repo) else ""
+
+
+def _detect_verify_infra(repo_dir):
+    real_repo = os.path.realpath(repo_dir)
+    found = set()
+    scan_specs = (
+        ((), "", ("verify-", "verify_", "feature-map", "feature_map")),
+        (("scripts",), "scripts/", ("verify-", "verify_", "feature-map", "feature_map")),
+        ((".cursor", "skills"), ".cursor/skills/", ("verify-", "verify_")),
+        ((".agents", "skills"), ".agents/skills/", ("verify-", "verify_")),
+        ((".gemini", "skills"), ".gemini/skills/", ("verify-", "verify_")),
+        ((".claude", "skills"), ".claude/skills/", ("verify-", "verify_")),
+    )
+    for parts, prefix, prefixes in scan_specs:
+        base = _safe_subdir(real_repo, parts)
+        if not base:
+            continue
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in entries:
+            if name.lower().startswith(prefixes):
+                fp = os.path.join(base, name)
+                if not os.path.islink(fp) and path_inside(fp, real_repo):
+                    found.add(f"{prefix}{name}")
+    features_dir = _safe_subdir(real_repo, ("features",))
+    if features_dir:
+        fmap = os.path.join(features_dir, "README.md")
+        if not os.path.islink(fmap) and os.path.isfile(fmap) and path_inside(fmap, real_repo):
+            found.add("features/README.md")
+    return sorted(found)
+
+
+def _detect_qa_skill():
+    skill = (os.environ.get("TRIAD_QA_SKILL") or "").strip()
+    if not skill or skill in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", skill):
+        return "none"
+    home = os.path.expanduser("~")
+    if not home or home == "~":
+        return "missing"
+    for base in ((".gemini", "config", "skills"), (".agents", "skills"), (".claude", "skills"), (".codex", "skills")):
+        cand = os.path.join(home, *base, skill, "SKILL.md")
+        if os.path.isfile(cand):
+            real = os.path.realpath(cand)
+            if os.path.basename(real) == "SKILL.md" and os.path.isfile(real):
+                return os.path.dirname(real)
+    return "missing"
+
+
+def cmd_init(args):
+    repo_dir = os.path.realpath(args.repo_dir)
+    raw_qa_skill = (os.environ.get("TRIAD_QA_SKILL") or "").strip()
+    if raw_qa_skill and (raw_qa_skill in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", raw_qa_skill)):
+        fail(f"invalid TRIAD_QA_SKILL (must be a single skill directory name): {raw_qa_skill}")
+    goal_errs = _handoffs.validate_goal_ref(
+        args.goal or "", ledger_dir=os.environ.get("AGENT_LEDGER_DIR", ""), worktree_dir=repo_dir
+    )
+    if goal_errs:
+        fail(f"invalid --goal: {'; '.join(goal_errs)}")
+    goal_ref = (args.goal or "").strip()
+    cmd = ["bash", INIT_SH, repo_dir, args.task_slug]
+    extra = [args.worktree or "", args.start_ref or "", args.master_ref or "", args.branch or ""]
+    while extra and extra[-1] == "":
+        extra.pop()
+    cmd.extend(extra)
+
+    res = run_capture(cmd, env=clean_git_env())
+    if res.returncode != 0:
+        sys.exit(norm_rc(res.returncode))
+    kv = parse_kv_lines(res.stdout)
+    required = ("WORKTREE_DIR", "WORKTREE_GITDIR", "MASTER_BASE_SHA", "WORKTREE_BASE_SHA", "LEDGER_DIR", "ALLOWED_FILES_FILE")
+    for k in required:
+        if k not in kv:
+            fail(f"init-worktree.sh did not emit {k}")
+
+    ledger_dir = os.path.realpath(kv["LEDGER_DIR"])
+    state = {
+        "version": 1, "task_slug": args.task_slug, "repo_dir": repo_dir, "tier": args.tier,
+        "branch_name": args.branch or "", "worktree_dir": kv["WORKTREE_DIR"], "worktree_gitdir": kv["WORKTREE_GITDIR"],
+        "master_base_sha": kv["MASTER_BASE_SHA"], "worktree_base_sha": kv["WORKTREE_BASE_SHA"],
+        "ledger_dir": ledger_dir, "allowed_files_file": kv["ALLOWED_FILES_FILE"],
+        "ext_round": 1, "round": 1, "batch": "", "last_prepared_round": 0, "local_closing_round": 0,
+        "prepared_rounds": [], "pre_build_gen": 0, "verify_started": False, "tree_pre_build": "",
+        "allow_no_verify_tree": "", "allow_no_e2e_tree": "", "e2e_policy": "", "e2e_policy_tree": "",
+        "qa_required": False, "verified_fp_file": "", "verified_tree": "",
+        "pre_fix_tree": "", "pre_fix_consumed_tree": "", "gpt_base_tree": "", "gpt_handoff_trees": [],
+        "ro_fp_before_file": "", "reviewed_tree": "", "last_reviewed_tree": "", "ro_verified_tree": "",
+        "ledger_recorded": False, "goal_ref": goal_ref, "repo_mode": args.repo_mode,
+        "input_full_dir": "", "input_focused_dir": "", "input_onto_dir": "", "input_ext_goal_dir": "",
+        "input_brainstorm_dir": "",
+        "commit_sha": "", "temp_dirs": [], "extra_files": [],
+    }
+    with ledger_lock(ledger_dir):
+        write_state_unlocked(ledger_dir, state)
+
+    repo_name = os.path.basename(repo_dir.rstrip(os.sep))
+    try:
+        hist = summarize_repo_history(repo_name)
+    except Exception as exc:
+        sys.stderr.write(f"WARN: failed to read historical ledger for feedforward: {exc}\n")
+        hist = {"runs": 0, "weeds_encoded": 0, "recurring_defects": {}}
+    verify_infra = _detect_verify_infra(kv["WORKTREE_DIR"])
+    qa_skill = _detect_qa_skill()
+    top_defects = ",".join(f"{k}:{v}" for k, v in list(hist["recurring_defects"].items())[:6])
+    out = {
+        "LEDGER_DIR": ledger_dir,
+        "WORKTREE_DIR": kv["WORKTREE_DIR"],
+        "ALLOWED_FILES_FILE": kv["ALLOWED_FILES_FILE"],
+        "MASTER_BASE_SHA": kv["MASTER_BASE_SHA"],
+        "WORKTREE_BASE_SHA": kv["WORKTREE_BASE_SHA"],
+        "TIER": args.tier,
+        "GOAL_REF": goal_ref,
+        "GOAL_SOURCE": _anti_anchor.goal_source(kv["WORKTREE_DIR"], goal_ref, ledger_dir=ledger_dir),
+        "REPO_MODE": args.repo_mode,
+        "ONTOLOGY_ENABLED": True,
+        "REPO_HISTORY_RUNS": hist["runs"],
+        "REPO_WEEDS_RATIO": f"{hist['weeds_encoded']}/{hist['runs']}",
+        "REPO_RECURRING_DEFECTS": top_defects or "none",
+        "VERIFY_INFRA": ",".join(verify_infra) if verify_infra else "none",
+        "QA_SKILL": qa_skill,
+    }
+    if args.branch:
+        out["BRANCH_NAME"] = args.branch
+    emit_kv_or_json(out, args.json)
+
+def cmd_status(args):
+    ledger_dir = resolve_ledger(args.ledger)
+    st = load_state(ledger_dir)
+    summary = {
+        "LEDGER_DIR": st["ledger_dir"],
+        "TASK_SLUG": st["task_slug"],
+        "TIER": st["tier"],
+        "EXT_ROUND": st.get("ext_round", 1),
+        "ROUND": st["round"],
+        "LOCAL_CLOSING_ROUND": st.get("local_closing_round", 0),
+        "BATCH": st.get("batch") or "",
+        "WORKTREE_DIR": st["worktree_dir"],
+        "BRANCH_NAME": st.get("branch_name") or "",
+        "MASTER_BASE_SHA": st["master_base_sha"],
+        "WORKTREE_BASE_SHA": st["worktree_base_sha"],
+        "ALLOWED_FILES_FILE": st["allowed_files_file"],
+        "TREE_PRE_BUILD": st.get("tree_pre_build") or "",
+        "E2E_POLICY": active_e2e_policy(st, st.get("tree_pre_build", "")),
+        "QA_REQUIRED": bool(st.get("qa_required", False)),
+        "VERIFIED_FP_FILE": st.get("verified_fp_file") or "",
+        "PRE_FIX_TREE": st.get("pre_fix_tree") or "",
+        "GPT_BASE_TREE": st.get("gpt_base_tree") or "",
+        "RO_FP_BEFORE_FILE": st.get("ro_fp_before_file") or "",
+        "REVIEWED_TREE": st.get("reviewed_tree") or "",
+        "LAST_REVIEWED_TREE": st.get("last_reviewed_tree") or "",
+        "RO_VERIFIED_TREE": st.get("ro_verified_tree") or "",
+        "PRE_FIX_CONSUMED_TREE": st.get("pre_fix_consumed_tree") or "",
+        "LEDGER_RECORDED": bool(st.get("ledger_recorded", False)),
+        "GOAL_REF": st.get("goal_ref") or "",
+        "GOAL_SOURCE": _anti_anchor.goal_source(st["worktree_dir"], st.get("goal_ref", ""), ledger_dir=ledger_dir),
+        "REPO_MODE": _handoffs.normalize_repo_mode(st.get("repo_mode", "brownfield")),
+        "ONTOLOGY_ENABLED": True,
+        "INPUT_FULL_DIR": st.get("input_full_dir") or "",
+        "INPUT_FOCUSED_DIR": st.get("input_focused_dir") or "",
+        "INPUT_ONTO_DIR": st.get("input_onto_dir") or "",
+        "HANDOFF_EXTERNAL_GOAL": (os.path.join(st["input_ext_goal_dir"], "external-goal.md") if st.get("input_ext_goal_dir") else ""),
+        "HANDOFF_BRAINSTORM": (os.path.join(st["input_brainstorm_dir"], "brainstorm-direction.md") if st.get("input_brainstorm_dir") else ""),
+        "COMMIT_SHA": st.get("commit_sha") or "",
+    }
+    emit_kv_or_json(summary, args.json)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="triad",
+        description="Stateful thin CLI facade for triad-delivery. Persists paths/hashes in $LEDGER_DIR/state.json.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("init", help="Create isolated worktree + ledger, initialize state.json, and emit repo defect feedforward.")
+    sp.add_argument("repo_dir")
+    sp.add_argument("task_slug")
+    sp.add_argument("--worktree", default="", help="Optional custom worktree path.")
+    sp.add_argument("--start-ref", default="", help="Optional start ref (default HEAD).")
+    sp.add_argument("--master-ref", default="", help="Optional master/base ref (default start-ref).")
+    sp.add_argument("--branch", default="", help="Optional new branch name to create in worktree.")
+    sp.add_argument("--tier", choices=["standard", "high-rigor"], default="standard")
+    sp.add_argument("--repo-mode", choices=["greenfield", "brownfield"], default="brownfield", help="Repository mode: greenfield (new repo) or brownfield (existing/prod repo, default).")
+    sp.add_argument("--goal", default="", help="Optional Ultimate Goal pointer (persisted in state).")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("status", help="Show recorded state.json paths and hashes.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("pre-build", help="Clean out-of-scope edits and lock TREE_PRE_BUILD.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--round", type=int, default=None)
+    sp.add_argument("--batch", default=None, help="Optional reset batch tag (e.g. p1 -> clean-pre-p1-r1.md).")
+    sp.add_argument("--local-closing", action="store_true", help="Allow rounds 4-5 for Class B isolated fixes when architecture/goal is sound.")
+    sp.add_argument("--allow-after-breaker", action="store_true", help="Allow exceeding round breaker (>3 global, >5 local) only after explicit user approval.")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_pre_build)
+
+    sp = sub.add_parser("verify", help="Run or record an empirical verification receipt (--e2e for core E2E, --qa for external QA, --repro for pre-edit failure).")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--name", required=True, help="Short check label e.g. unit, e2e-suite, qa-acceptance, repro.")
+    sp.add_argument("--e2e", action="store_true", help="Mark receipt as core E2E proof (required before prepare-cr unless --defer-e2e-to-qa or --allow-no-e2e).")
+    sp.add_argument("--qa", action="store_true", help="Record post-CR external QA receipt on frozen REVIEWED_TREE (--record-only --tree <SHA>; enforces RO).")
+    sp.add_argument("--tree", default="", help="Required with --qa: exact 40-char REVIEWED_TREE SHA tested by external QA.")
+    sp.add_argument("--repro", action="store_true", help="Record a red-before-green failing reproduction (expects non-zero exit).")
+    sp.add_argument("--record-only", action="store_true", help="Record an interactive/external proof without running a command.")
+    sp.add_argument("--status", choices=["VERIFIED", "INCONCLUSIVE", "NOT_VERIFIED"], default="")
+    sp.add_argument("--summary", default="", help="Short summary of observed result / target build identity.")
+    sp.add_argument("--artifact", default="", help="Persistent proof artifact path (must be outside worktree & ledger).")
+    sp.add_argument("--timeout", type=int, default=1800)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute after '--'.")
+    sp.set_defaults(func=cmd_verify)
+
+    sp = sub.add_parser("hygiene", help="Run read-only diff-hygiene.py scanner.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--max-lines", type=int, default=500)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--strict", action="store_true")
+    sp.add_argument("--scan-workspace-nav", action="store_true", help="Also scan untouched AI-Ready nav/goal docs across worktree.")
+    sp.set_defaults(func=cmd_hygiene)
+
+    sp = sub.add_parser("post-build", help="Run deterministic hygiene, verify >=1 VERIFIED E2E receipt & zero drift, and lock VERIFIED_FP_FILE.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--max-lines", type=int, default=500)
+    sp.add_argument("--allow-hygiene-warn", action="store_true", help="Allow justified hard diff-hygiene breaches.")
+    sp.add_argument("--allow-nav-warn", action="store_true", help="Waive justified untouched workspace nav warnings without disabling source/anchor gates.")
+    sp.add_argument("--allow-no-verify", action="store_true", help="Allow justified zero-receipt exception when no verification command applies.")
+    eg_pb = sp.add_mutually_exclusive_group()
+    eg_pb.add_argument("--allow-no-e2e", action="store_true", help="Waive E2E permanently for justified non-E2E tasks.")
+    eg_pb.add_argument("--defer-e2e-to-qa", action="store_true", help="Defer E2E from Step 2 to Step 4 external QA (blocks commit until post-CR --qa VERIFIED).")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_post_build)
+
+    sp = sub.add_parser("snapshot-pre-fix", help="Snapshot PRE_FIX_TREE right before starting an internal Neon repair edit pass.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--round", type=int, default=None)
+    sp.add_argument("--from-reviewed", action="store_true", help="Anchor PRE_FIX_TREE to prior REVIEWED_TREE if repair edits already started.")
+    sp.add_argument("--local-closing", action="store_true", help="Allow rounds 4-5 for Class B isolated fixes when architecture/goal is sound.")
+    sp.add_argument("--allow-after-breaker", action="store_true", help="Allow exceeding round breaker (>3 global, >5 local) only after explicit user approval.")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_snapshot_pre_fix)
+
+    sp = sub.add_parser("next-gpt-cycle", help="Anchor GPT_BASE_TREE/PRE_FIX_TREE from verified REVIEWED_TREE and start a fresh Neon internal cycle for external GPT fixes.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--from-reviewed", action="store_true", help="Anchor to REVIEWED_TREE if repair edits already started.")
+    sp.add_argument("--allow-after-breaker", action="store_true", help="Allow ext_round > 3 only after explicit user approval.")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_next_gpt_cycle)
+
+    sp = sub.add_parser("prepare-cr", help="Auto-chain post-build if needed, lock RO fingerprint, export fix-delta, attach focused evidence, and render Neon handoff(s).")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--scope", choices=["full", "dual"], default="")
+    sp.add_argument("--goal", default=None, help="Set/update/clear (pass '') Ultimate Goal pointer for zero-anchor handoffs.")
+    sp.add_argument("--repo-mode", choices=["greenfield", "brownfield"], default=None, help="Override repository mode (greenfield|brownfield) for zero-anchor handoffs.")
+    sp.add_argument("--max-lines", type=int, default=500)
+    sp.add_argument("--allow-hygiene-warn", action="store_true")
+    sp.add_argument("--allow-nav-warn", action="store_true", help="Waive justified untouched workspace nav warnings without disabling post-build source gates.")
+    sp.add_argument("--allow-no-verify", action="store_true")
+    eg_cr = sp.add_mutually_exclusive_group()
+    eg_cr.add_argument("--allow-no-e2e", action="store_true")
+    eg_cr.add_argument("--defer-e2e-to-qa", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_prepare_cr)
+
+    sp = sub.add_parser("prepare-brainstorm", help="Emit single-pass zero-anchor direction-brainstorm prompt (pre-init --repo or post-init --ledger; no plan loop).")
+    sp.add_argument("--repo", default=None, help="Pre-init read-only repo directory (use in Step 0 before triad init).")
+    sp.add_argument("--ledger", default="", help="Post-init ledger directory (mutually exclusive with --repo).")
+    sp.add_argument("--goal", default=None, help="Optional Ultimate Goal (in --ledger mode, ephemeral prompt override only).")
+    sp.add_argument("--repo-mode", choices=["greenfield", "brownfield"], default=None, help="Repo mode (greenfield|brownfield; default brownfield in --repo, ephemeral override in --ledger).")
+    sp.add_argument("--allow-nav-warn", action="store_true", help="Waive justified untouched workspace nav warnings before brainstorm.")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_prepare_brainstorm)
+
+    sp = sub.add_parser("check-handoff", help="Validate CR handoff(s) for unfilled FILL slots/leaks and verify frozen RO baseline.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_check_handoff)
+
+    sp = sub.add_parser("verify-ro", help="Verify worktree was not modified during blind review (exit 3 = RO taint).")
+    sp.add_argument("--ledger", default="")
+    sp.set_defaults(func=cmd_verify_ro)
+
+    sp = sub.add_parser("commit", help="Commit exact reviewed tree via commit-reviewed-tree.sh (exit 4 = hook rewrite).")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("-m", "--message", required=True)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_commit)
+
+    sp = sub.add_parser("record-ledger", help="Append paired delivery metrics to external ~/.local/state/triad-delivery/delivery-ledger.tsv.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--ledger-file", default="")
+    sp.add_argument("--task", default="")
+    sp.add_argument("--repo", default="")
+    sp.add_argument("--tier", choices=["read-only", "standard", "high-rigor"], default="")
+    sp.add_argument("--cr-rounds", type=int, default=None)
+    sp.add_argument("--cr-seats", default=None, help="Seat count (non-negative int or 'unknown').")
+    sp.add_argument("--breaker", choices=["none", "premise", "r2_div", "r3", "r5_local"], default="none")
+    sp.add_argument("--caught", default="none", help="Verified blockers per seat/stage e.g. neon_r1_full=1,gpt_r1_full=2,gpt_foc=0 or none.")
+    sp.add_argument("--rejected", default="0", help="Rejected external findings: non-negative int, 'unknown', or per-seat/stage e.g. gpt=4,neon=1 or gpt_r1_full=2.")
+    sp.add_argument("--verify-status", choices=["VERIFIED", "PENDING", "INCONCLUSIVE"], default="")
+    sp.add_argument("--verify-artifact", default="unit+e2e", help="Short type e.g. unit+cli, http-trace, ui-screenshot, readonly-trace.")
+    sp.add_argument("--defects", default="none", help="Comma-separated defect class tags e.g. primary-read-after-write,db-lock-order.")
+    sp.add_argument("--refs-opened", default="none", help="Comma-separated reference docs opened during task e.g. principles,guardrails.")
+    sp.add_argument("--weeds-encoded", type=int, default=0)
+    sp.add_argument("--escaped", choices=["no", "yes", "unknown"], default="unknown")
+    sp.add_argument("--commit-sha", default="")
+    sp.add_argument("--notes", default="")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_record_ledger)
+
+    sp = sub.add_parser("stats", help="Summarize paired delivery metrics & recurring defect classes from external delivery-ledger.tsv.")
+    sp.add_argument("--ledger-file", default="")
+    sp.add_argument("--repo", default="", help="Optional repo name filter (shows recurring >=2x defect classes for /correct).")
+    sp.add_argument("--exclude-repo", action="append", default=[], help="Optional repo name(s) to exclude (repeatable or comma-separated, e.g. --exclude-repo triad-delivery).")
+    sp.add_argument("--era", choices=["all", "v2", "v1"], default="all")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_stats)
+
+    sp = sub.add_parser("audit-escapes", help="Scan target repo git log for reverts of ledger commit SHAs (read-only unless --update).")
+    sp.add_argument("--repo-dir", required=True, help="Local path to target git repository.")
+    sp.add_argument("--repo", default="", help="Optional ledger repo name override (defaults to basename of --repo-dir).")
+    sp.add_argument("--ledger-file", default="")
+    sp.add_argument("--update", action="store_true", help="Write confirmed reverted commits as escaped_or_reverted=yes in ledger TSV.")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_audit_escapes)
+
+    sp = sub.add_parser("cleanup", help="Safely bind/remove worktree and delete exact recorded temp/ledger paths.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--bind-branch", default="", help="Bind commit SHA to branch in repo before removing detached worktree.")
+    sp.add_argument("--keep-worktree", action="store_true", help="Keep worktree directory; clean only temp CR/ledger artifacts.")
+    sp.add_argument("--skip-ledger", action="store_true", help="Skip reminder gate requiring record-ledger before deleting ledger.")
+    sp.add_argument("--force", action="store_true", help="Allow overwriting an existing --bind-branch or removing a dirty worktree.")
+    sp.add_argument("--dry-run", action="store_true", help="Print exact paths and git actions without changing anything.")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_cleanup)
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
