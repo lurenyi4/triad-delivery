@@ -5,6 +5,7 @@ import os
 import tempfile
 
 from . import handoffs
+from .triad_compat import is_link_or_reparse, strip_trailing_sep
 from .triad_state import fail, paths_overlap
 
 
@@ -223,8 +224,8 @@ def validate_persistent_artifact(raw_artifact, ledger_dir, st):
         fail(f"--artifact must not contain newlines or backticks: {raw_artifact!r}")
     if not os.path.isabs(raw_artifact):
         fail(f"--artifact must be an absolute persistent path outside temp/ledger/worktree: {raw_artifact}")
-    norm_raw = raw_artifact.rstrip(os.sep) or os.sep
-    if os.path.islink(norm_raw):
+    norm_raw = strip_trailing_sep(raw_artifact)
+    if is_link_or_reparse(norm_raw):
         fail(f"--artifact must not be a symlink: {raw_artifact}")
     real_art = os.path.realpath(norm_raw)
     if handoffs.LEDGER_DIR_TOKEN_RE.search(raw_artifact) or handoffs.LEDGER_DIR_TOKEN_RE.search(real_art):
@@ -255,7 +256,7 @@ def _append_receipt_section(lines, r, ledger_dir, st, full_isolation):
         sum_clean = handoffs.sanitize_evidence_text(str(r["summary"]), ledger_dir=ledger_dir, full_isolation=full_isolation)
         lines.append(f"- **Summary**: {sum_clean}")
     art = r.get("artifact") or ""
-    if art and not any(ch in art for ch in ("\r", "\n", "`")) and os.path.isabs(art) and not os.path.islink(art.rstrip(os.sep) or os.sep):
+    if art and not any(ch in art for ch in ("\r", "\n", "`")) and os.path.isabs(art) and not is_link_or_reparse(art):
         real_art = os.path.realpath(art)
         forbidden = _artifact_forbidden_roots(ledger_dir, st)
         if (

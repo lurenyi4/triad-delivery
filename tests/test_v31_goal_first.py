@@ -13,7 +13,7 @@ TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
 if TESTS_DIR not in sys.path:
     sys.path.insert(0, TESTS_DIR)
 
-from test_helpers import SCRIPTS, TRIAD, assert_eq, assert_true, git_commit, run
+from test_helpers import CAN_SYMLINK, SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, git_commit, run
 from test_v31_nav_unit import make_git_repo as _make_git_repo, run_v31_nav_unit_tests
 
 
@@ -308,7 +308,7 @@ def run_v31_cli_e2e_tests(tmp_root):
     open(os.path.join(wt, "CLAUDE.md"), "w", encoding="utf-8").write("# Map\n状态：Neon已APPROVED，10/10 E2E passed\n")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "v31 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e1", "--", "true"]).returncode, 0, "v31 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e1", "--", *TRUE_CMD]).returncode, 0, "v31 verify --e2e")
     r_pb_leak = run([TRIAD, "post-build", "--ledger", ledger])
     assert_eq(r_pb_leak.returncode, 2, "post-build hard-blocks workspace_anchor_leak in root CLAUDE.md")
     assert_true("workspace_anchor_leak" in r_pb_leak.stderr, "post-build stderr names workspace_anchor_leak")
@@ -317,7 +317,7 @@ def run_v31_cli_e2e_tests(tmp_root):
 
     open(os.path.join(wt, "CLAUDE.md"), "w", encoding="utf-8").write("# Map\n- Ultimate Goal: refs/concept.png\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "v31 re-pre-build with neutral CLAUDE.md")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e2", "--", "true"]).returncode, 0, "v31 re-verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e2", "--", *TRUE_CMD]).returncode, 0, "v31 re-verify --e2e")
 
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--defer-e2e-to-qa"]).returncode, 2, "prepare-cr blocks untouched stale README.md before mutating state")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--allow-hygiene-warn"]).returncode, 2, "--allow-hygiene-warn alone does not waive untouched stale README.md")
@@ -330,10 +330,11 @@ def run_v31_cli_e2e_tests(tmp_root):
     r_loc_both = run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--allow-hygiene-warn", "--allow-nav-warn"])
     assert_true(r_loc_both.returncode == 2 and "workspace_anchor_leak" in r_loc_both.stderr, "both --allow-hygiene-warn and --allow-nav-warn still block workspace_anchor_leak in CLAUDE.local.md")
     os.unlink(os.path.join(wt, "CLAUDE.local.md"))
-    os.symlink(os.path.join(tmp_root, "nonexistent-poison.md"), os.path.join(wt, "CLAUDE.local.md"))
-    r_sym = run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--allow-hygiene-warn", "--allow-nav-warn"])
-    assert_true(r_sym.returncode == 2 and "unsafe_nav_symlink" in r_sym.stderr, "unsafe_nav_symlink is unconditionally blocked even with both --allow-hygiene-warn and --allow-nav-warn")
-    os.unlink(os.path.join(wt, "CLAUDE.local.md"))
+    if CAN_SYMLINK:
+        os.symlink(os.path.join(tmp_root, "nonexistent-poison.md"), os.path.join(wt, "CLAUDE.local.md"))
+        r_sym = run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--allow-hygiene-warn", "--allow-nav-warn"])
+        assert_true(r_sym.returncode == 2 and "unsafe_nav_symlink" in r_sym.stderr, "unsafe_nav_symlink is unconditionally blocked even with both --allow-hygiene-warn and --allow-nav-warn")
+        os.unlink(os.path.join(wt, "CLAUDE.local.md"))
 
     r_bad_goal = run([TRIAD, "prepare-cr", "--ledger", ledger, "--goal", "全部150/150 E2E passed通过", "--allow-nav-warn"])
     assert_eq(r_bad_goal.returncode, 2, "prepare-cr rejects leaking --goal before mutating state")
@@ -355,9 +356,10 @@ def run_v31_cli_e2e_tests(tmp_root):
     os.unlink(ext_hf)
     assert_eq(run([TRIAD, "check-handoff", "--ledger", ledger]).returncode, 2, "check-handoff blocks deleted external-goal.md")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 2, "verify-ro revalidates and blocks deleted external-goal.md")
-    os.symlink(os.path.join(tmp_root, "nonexistent-target.md"), ext_hf)
-    assert_eq(run([TRIAD, "check-handoff", "--ledger", ledger]).returncode, 2, "check-handoff blocks broken symlink external-goal.md")
-    os.unlink(ext_hf)
+    if CAN_SYMLINK:
+        os.symlink(os.path.join(tmp_root, "nonexistent-target.md"), ext_hf)
+        assert_eq(run([TRIAD, "check-handoff", "--ledger", ledger]).returncode, 2, "check-handoff blocks broken symlink external-goal.md")
+        os.unlink(ext_hf)
     open(ext_hf, "w", encoding="utf-8").write(orig_ext)
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "verify-ro succeeds with intact canonical handoffs")
     onto_hf = p1["HANDOFF_ONTO"]
@@ -389,7 +391,7 @@ def run_v31_cli_e2e_tests(tmp_root):
     open(allowed, "a", encoding="utf-8").write("README.md\n")
     open(os.path.join(wt, "README.md"), "a", encoding="utf-8").write("\n## Usage\nRun app.\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "navpb"]).returncode, 0, "pre-build batch navpb for modified README.md")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e-navpb", "--", "true"]).returncode, 0, "verify --e2e batch navpb")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e-navpb", "--", *TRUE_CMD]).returncode, 0, "verify --e2e batch navpb")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 2, "post-build blocks untouched pre-existing leak line in modified README.md")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger, "--allow-hygiene-warn"]).returncode, 2, "post-build --allow-hygiene-warn cannot waive untouched line in modified README.md")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger, "--allow-nav-warn"]).returncode, 0, "post-build --allow-nav-warn waives untouched pre-existing line in modified README.md")

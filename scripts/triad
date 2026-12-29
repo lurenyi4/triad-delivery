@@ -32,6 +32,8 @@ def _load_local_pkg(lib_dir):
 
 
 _PKG = _load_local_pkg(LIB_DIR)
+_triad_compat = importlib.import_module(f"{_PKG}.triad_compat")
+_triad_compat.configure_utf8_stdio()
 _triad_state = importlib.import_module(f"{_PKG}.triad_state")
 _triad_verify = importlib.import_module(f"{_PKG}.triad_verify")
 _triad_review = importlib.import_module(f"{_PKG}.triad_review")
@@ -54,7 +56,8 @@ cmd_verify_ro = _triad_review.cmd_verify_ro
 INIT_SH, active_e2e_policy, clean_git_env = _triad_state.INIT_SH, _triad_state.active_e2e_policy, _triad_state.clean_git_env
 emit_kv_or_json, fail, ledger_lock = _triad_state.emit_kv_or_json, _triad_state.fail, _triad_state.ledger_lock
 load_state, norm_rc, parse_kv_lines = _triad_state.load_state, _triad_state.norm_rc, _triad_state.parse_kv_lines
-path_inside, resolve_ledger, run_capture = _triad_state.path_inside, _triad_state.resolve_ledger, _triad_state.run_capture
+path_inside, require_bash, resolve_ledger, run_capture = _triad_state.path_inside, _triad_state.require_bash, _triad_state.resolve_ledger, _triad_state.run_capture
+is_link_or_reparse, resolve_home_dir, strip_trailing_sep = _triad_compat.is_link_or_reparse, _triad_compat.resolve_home_dir, _triad_compat.strip_trailing_sep
 write_state_unlocked = _triad_state.write_state_unlocked
 cmd_hygiene, cmd_post_build, cmd_pre_build = _triad_verify.cmd_hygiene, _triad_verify.cmd_post_build, _triad_verify.cmd_pre_build
 cmd_snapshot_pre_fix, cmd_verify = _triad_verify.cmd_snapshot_pre_fix, _triad_verify.cmd_verify
@@ -64,7 +67,7 @@ def _safe_subdir(real_repo, parts):
     cur = real_repo
     for part in parts:
         nxt = os.path.join(cur, part)
-        if os.path.islink(nxt) or not os.path.isdir(nxt):
+        if is_link_or_reparse(nxt) or not os.path.isdir(nxt):
             return ""
         cur = nxt
     return cur if path_inside(cur, real_repo) else ""
@@ -92,12 +95,12 @@ def _detect_verify_infra(repo_dir):
         for name in entries:
             if name.lower().startswith(prefixes):
                 fp = os.path.join(base, name)
-                if not os.path.islink(fp) and path_inside(fp, real_repo):
+                if not is_link_or_reparse(fp) and path_inside(fp, real_repo):
                     found.add(f"{prefix}{name}")
     features_dir = _safe_subdir(real_repo, ("features",))
     if features_dir:
         fmap = os.path.join(features_dir, "README.md")
-        if not os.path.islink(fmap) and os.path.isfile(fmap) and path_inside(fmap, real_repo):
+        if not is_link_or_reparse(fmap) and os.path.isfile(fmap) and path_inside(fmap, real_repo):
             found.add("features/README.md")
     return sorted(found)
 
@@ -106,7 +109,7 @@ def _detect_qa_skill():
     skill = (os.environ.get("TRIAD_QA_SKILL") or "").strip()
     if not skill or skill in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", skill):
         return "none"
-    home = os.path.expanduser("~")
+    home = resolve_home_dir()
     if not home or home == "~":
         return "missing"
     for base in ((".gemini", "config", "skills"), (".agents", "skills"), (".claude", "skills"), (".codex", "skills")):
@@ -129,7 +132,7 @@ def cmd_init(args):
     if goal_errs:
         fail(f"invalid --goal: {'; '.join(goal_errs)}")
     goal_ref = (args.goal or "").strip()
-    cmd = ["bash", INIT_SH, repo_dir, args.task_slug]
+    cmd = [require_bash(), INIT_SH, repo_dir, args.task_slug]
     extra = [args.worktree or "", args.start_ref or "", args.master_ref or "", args.branch or ""]
     while extra and extra[-1] == "":
         extra.pop()
@@ -150,7 +153,7 @@ def cmd_init(args):
         "branch_name": args.branch or "", "worktree_dir": kv["WORKTREE_DIR"], "worktree_gitdir": kv["WORKTREE_GITDIR"],
         "master_base_sha": kv["MASTER_BASE_SHA"], "worktree_base_sha": kv["WORKTREE_BASE_SHA"],
         "ledger_dir": ledger_dir, "allowed_files_file": kv["ALLOWED_FILES_FILE"],
-        "ext_round": 1, "round": 1, "batch": "", "last_prepared_round": 0, "local_closing_round": 0,
+        "ext_round": 1, "round": 1, "batch": "", "last_prepared_round": 0, "local_closing_round": 0, "local_closing_limit": _triad_state.MAX_LOCAL_AUTO_ROUNDS,
         "prepared_rounds": [], "pre_build_gen": 0, "verify_started": False, "tree_pre_build": "",
         "allow_no_verify_tree": "", "allow_no_e2e_tree": "", "e2e_policy": "", "e2e_policy_tree": "",
         "qa_required": False, "verified_fp_file": "", "verified_tree": "",
@@ -164,7 +167,7 @@ def cmd_init(args):
     with ledger_lock(ledger_dir):
         write_state_unlocked(ledger_dir, state)
 
-    repo_name = os.path.basename(repo_dir.rstrip(os.sep))
+    repo_name = os.path.basename(strip_trailing_sep(repo_dir))
     try:
         hist = summarize_repo_history(repo_name)
     except Exception as exc:
@@ -204,6 +207,7 @@ def cmd_status(args):
         "EXT_ROUND": st.get("ext_round", 1),
         "ROUND": st["round"],
         "LOCAL_CLOSING_ROUND": st.get("local_closing_round", 0),
+        "LOCAL_CLOSING_LIMIT": _triad_state.local_closing_limit(st),
         "BATCH": st.get("batch") or "",
         "WORKTREE_DIR": st["worktree_dir"],
         "BRANCH_NAME": st.get("branch_name") or "",
@@ -265,8 +269,8 @@ def build_parser():
     sp.add_argument("--ledger", default="")
     sp.add_argument("--round", type=int, default=None)
     sp.add_argument("--batch", default=None, help="Optional reset batch tag (e.g. p1 -> clean-pre-p1-r1.md).")
-    sp.add_argument("--local-closing", action="store_true", help="Allow rounds 4-5 for Class B isolated fixes when architecture/goal is sound.")
-    sp.add_argument("--allow-after-breaker", action="store_true", help="Allow exceeding round breaker (>3 global, >5 local) only after explicit user approval.")
+    sp.add_argument("--local-closing", action="store_true", help="Allow Class B isolated closing rounds within the active 5-round checkpoint window (R4-R5, R6-R10, ...).")
+    sp.add_argument("--allow-after-breaker", action="store_true", help="Unlock the next 5-round checkpoint window (e.g. R6-R10, R11-R15) or bypass R3 after explicit user approval.")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_pre_build)
 
@@ -310,8 +314,8 @@ def build_parser():
     sp.add_argument("--ledger", default="")
     sp.add_argument("--round", type=int, default=None)
     sp.add_argument("--from-reviewed", action="store_true", help="Anchor PRE_FIX_TREE to prior REVIEWED_TREE if repair edits already started.")
-    sp.add_argument("--local-closing", action="store_true", help="Allow rounds 4-5 for Class B isolated fixes when architecture/goal is sound.")
-    sp.add_argument("--allow-after-breaker", action="store_true", help="Allow exceeding round breaker (>3 global, >5 local) only after explicit user approval.")
+    sp.add_argument("--local-closing", action="store_true", help="Allow Class B isolated closing rounds within the active 5-round checkpoint window (R4-R5, R6-R10, ...).")
+    sp.add_argument("--allow-after-breaker", action="store_true", help="Unlock the next 5-round checkpoint window (e.g. R6-R10, R11-R15) or bypass R3 after explicit user approval.")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_snapshot_pre_fix)
 
@@ -370,7 +374,7 @@ def build_parser():
     sp.add_argument("--tier", choices=["read-only", "standard", "high-rigor"], default="")
     sp.add_argument("--cr-rounds", type=int, default=None)
     sp.add_argument("--cr-seats", default=None, help="Seat count (non-negative int or 'unknown').")
-    sp.add_argument("--breaker", choices=["none", "premise", "r2_div", "r3", "r5_local"], default="none")
+    sp.add_argument("--breaker", choices=["none", "premise", "r2_div", "r3", "r5_local", "r10_local"], default="none")
     sp.add_argument("--caught", default="none", help="Verified blockers per seat/stage e.g. neon_r1_full=1,gpt_r1_full=2,gpt_foc=0 or none.")
     sp.add_argument("--rejected", default="0", help="Rejected external findings: non-negative int, 'unknown', or per-seat/stage e.g. gpt=4,neon=1 or gpt_r1_full=2.")
     sp.add_argument("--verify-status", choices=["VERIFIED", "PENDING", "INCONCLUSIVE"], default="")

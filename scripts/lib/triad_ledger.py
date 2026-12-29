@@ -3,16 +3,16 @@
 import collections
 import csv
 import datetime
-import fcntl
 import json
 import os
 import re
 import stat
 import statistics
 
+from .triad_compat import expand_user_path, file_lock, is_link_or_reparse, strip_trailing_sep
 from .triad_receipts import derive_verify_status
 from .triad_state import (
-    DEFAULT_LEDGER_TSV, LEDGER_HEADER, SKILL_DIR,
+    LEDGER_HEADER, SKILL_DIR,
     active_e2e_policy, check_candidate_live_consistent, emit_kv_or_json, fail, ledger_lock, load_state, mutate_state,
     path_inside, read_state_unlocked, resolve_ledger, run_git, write_state_unlocked,
 )
@@ -92,16 +92,16 @@ def _to_int_opt(val):
 
 
 def _ledger_paths(explicit=""):
-    raw = os.path.expanduser(explicit or os.environ.get("TRIAD_LEDGER_FILE") or DEFAULT_LEDGER_TSV)
+    raw = expand_user_path(explicit or os.environ.get("TRIAD_LEDGER_FILE") or "~/.local/state/triad-delivery/delivery-ledger.tsv")
     return raw, os.path.realpath(raw)
 
 
 def _check_regular_or_missing(ledger_file):
-    norm = ledger_file.rstrip(os.sep) or os.sep
+    norm = strip_trailing_sep(ledger_file)
     try:
         st_res = os.stat(ledger_file)
     except FileNotFoundError:
-        if os.path.islink(norm):
+        if is_link_or_reparse(norm):
             raise OSError(f"ledger path is a broken symlink: {ledger_file}")
         return False
     if not stat.S_ISREG(st_res.st_mode):
@@ -190,7 +190,7 @@ def cmd_record_ledger(args):
         ledger_dir = resolve_ledger(ledger_ref)
         st = load_state(ledger_dir)
         task = task or st.get("task_slug", "")
-        repo = repo or os.path.basename(st.get("repo_dir", "").rstrip(os.sep))
+        repo = repo or os.path.basename(strip_trailing_sep(st.get("repo_dir", "")))
         tier = tier or st.get("tier", "standard")
         recorded_sha = (st.get("commit_sha") or "").strip()
         rec_sha_before = recorded_sha
@@ -277,42 +277,38 @@ def cmd_record_ledger(args):
             fh.flush()
             os.fsync(fh.fileno())
 
-    with open(lock_file, "a+") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            if ledger_dir:
-                with ledger_lock(ledger_dir):
-                    cur_st = read_state_unlocked(ledger_dir)
-                    cur_e2e_policy = active_e2e_policy(cur_st, tree_pre_before)
-                    if (
-                        cur_st.get("pre_build_gen", 0) != gen_before
-                        or cur_st.get("tree_pre_build", "") != tree_pre_before
-                        or cur_e2e_policy != e2e_policy_before
-                        or bool(cur_st.get("qa_required", False)) != qa_req_before
-                        or cur_st.get("ro_verified_tree", "") != ro_ver_before
-                        or cur_st.get("ro_fp_before_file", "") != ro_fp_before
-                        or cur_st.get("verified_fp_file", "") != vfp_before
-                        or cur_st.get("reviewed_tree", "") != rev_tree_before
-                        or (cur_st.get("commit_sha") or "").strip() != rec_sha_before
-                    ):
-                        fail("task verification/commit state changed while waiting to record ledger; retry record-ledger.")
-                    cur_derived, cur_ro_drifted = _derive_ledger_verify_status(
-                        ledger_dir, cur_st, tree_pre_before, cur_e2e_policy, gen_before, has_commit_sha,
-                    )
-                    if cur_ro_drifted and cur_st.get("ro_verified_tree"):
-                        cur_st["ro_verified_tree"] = ""
-                    if cur_derived != derived_verify:
-                        if cur_ro_drifted:
-                            write_state_unlocked(ledger_dir, cur_st)
-                        fail("task verification/commit state changed while waiting to record ledger; retry record-ledger.")
-                    _append_tsv()
-                    cur_st["ledger_recorded"] = True
-                    cur_st["ledger_recorded_sha"] = commit_sha
-                    write_state_unlocked(ledger_dir, cur_st)
-            else:
+    with file_lock(lock_file):
+        if ledger_dir:
+            with ledger_lock(ledger_dir):
+                cur_st = read_state_unlocked(ledger_dir)
+                cur_e2e_policy = active_e2e_policy(cur_st, tree_pre_before)
+                if (
+                    cur_st.get("pre_build_gen", 0) != gen_before
+                    or cur_st.get("tree_pre_build", "") != tree_pre_before
+                    or cur_e2e_policy != e2e_policy_before
+                    or bool(cur_st.get("qa_required", False)) != qa_req_before
+                    or cur_st.get("ro_verified_tree", "") != ro_ver_before
+                    or cur_st.get("ro_fp_before_file", "") != ro_fp_before
+                    or cur_st.get("verified_fp_file", "") != vfp_before
+                    or cur_st.get("reviewed_tree", "") != rev_tree_before
+                    or (cur_st.get("commit_sha") or "").strip() != rec_sha_before
+                ):
+                    fail("task verification/commit state changed while waiting to record ledger; retry record-ledger.")
+                cur_derived, cur_ro_drifted = _derive_ledger_verify_status(
+                    ledger_dir, cur_st, tree_pre_before, cur_e2e_policy, gen_before, has_commit_sha,
+                )
+                if cur_ro_drifted and cur_st.get("ro_verified_tree"):
+                    cur_st["ro_verified_tree"] = ""
+                if cur_derived != derived_verify:
+                    if cur_ro_drifted:
+                        write_state_unlocked(ledger_dir, cur_st)
+                    fail("task verification/commit state changed while waiting to record ledger; retry record-ledger.")
                 _append_tsv()
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                cur_st["ledger_recorded"] = True
+                cur_st["ledger_recorded_sha"] = commit_sha
+                write_state_unlocked(ledger_dir, cur_st)
+        else:
+            _append_tsv()
 
     emit_kv_or_json(
         {"LEDGER_FILE": ledger_file, "COMMIT_SHA": commit_sha, "VERIFY_STATUS": verify_status, "CR_ROUNDS": cr_rounds, "CR_SEATS": cr_seats_val, "RECORDED": True},

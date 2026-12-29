@@ -272,22 +272,31 @@ def path_aliases(raw_path):
     raw, real = raw_path.rstrip("/\\"), os.path.realpath(raw_path).rstrip("/\\")
     aliases = {raw, real}
     for p in list(aliases):
-        aliases.update((p.replace("\\", "/"), p.replace("/", "\\")))
-    for p in list(aliases):
-        if p.startswith("/private/tmp/"):
-            aliases.add("/tmp/" + p[len("/private/tmp/"):])
-        elif p == "/private/tmp":
+        pp = p.replace("\\", "/")
+        aliases.update((pp, pp.replace("/", "\\")))
+        if os.name == "nt" and len(pp) >= 2 and (len(pp) == 2 or pp[2] == "/"):
+            if pp[0].isalpha() and pp[1] == ":":
+                aliases.add("/" + pp[0].lower() + pp[2:])
+            elif pp[0] == "/" and pp[1].isalpha():
+                drv = pp[1].upper() + ":" + pp[2:]
+                aliases.update((drv, drv.replace("/", "\\")))
+        if pp.startswith("/private/tmp/"):
+            aliases.add("/tmp/" + pp[len("/private/tmp/"):])
+        elif pp == "/private/tmp":
             aliases.add("/tmp")
-        if p.startswith("/private/var/"):
-            aliases.add("/var/" + p[len("/private/var/"):])
-    home_exp = os.path.expanduser("~")
-    home_raw = home_exp.rstrip("/\\") if home_exp and home_exp != "~" else ""
+        if pp.startswith("/private/var/"):
+            aliases.add("/var/" + pp[len("/private/var/"):])
+    home_cands = [os.path.expanduser("~")]
+    if os.name == "nt" and (os.environ.get("HOME") or "").strip():
+        home_cands.append(os.environ["HOME"].strip())
     _bare_drv = lambda s: os.name == "nt" and len(s) == 2 and s[1] == ":"
     homes = set()
-    if home_raw and not _bare_drv(home_raw):
-        for h in (home_raw, os.path.realpath(home_raw).rstrip("/\\")):
-            if h and h != "/" and not _bare_drv(h):
-                homes.add(h.replace("\\", "/"))
+    for home_exp in home_cands:
+        home_raw = home_exp.rstrip("/\\") if home_exp and home_exp != "~" else ""
+        if home_raw and not _bare_drv(home_raw):
+            for h in (home_raw, os.path.realpath(home_raw).rstrip("/\\")):
+                if h and h != "/" and not _bare_drv(h):
+                    homes.add(h.replace("\\", "/"))
     for h in homes:
         h_pfx, h_low = h + "/", (h + "/").lower()
         for p in list(aliases):

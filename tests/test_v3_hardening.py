@@ -7,7 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from test_helpers import SCRIPTS, TRIAD, assert_eq, assert_true, git_commit, run
+from test_helpers import SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, git_commit, run
 
 
 def _qa_verify(ledger, tree, status, summary, name="ext-qa", extra=()):
@@ -42,7 +42,7 @@ def _test_v3_r2_hardening_e2e(tmp_root):
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write(v1_src)
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "r2-hard R1 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", "true"]).returncode, 0, "r2-hard R1 e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", *TRUE_CMD]).returncode, 0, "r2-hard R1 e2e")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\n# pre-pb-dirty\n")
     r_pre_led = run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--verify-status", "VERIFIED"])
     assert_eq(r_pre_led.returncode, 2, "uncommitted pre-built dirty worktree cannot record VERIFIED")
@@ -55,7 +55,7 @@ def _test_v3_r2_hardening_e2e(tmp_root):
 
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--from-reviewed"]).returncode, 0, "r2-hard R2 empty-fix snapshot")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "r2-hard R2 same-tree pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", "true"]).returncode, 0, "r2-hard R2 same-tree e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", *TRUE_CMD]).returncode, 0, "r2-hard R2 same-tree e2e")
     r_same_pb = run([TRIAD, "post-build", "--ledger", ledger])
     assert_eq(r_same_pb.returncode, 2, "cross-gen same-tree qa NOT_VERIFIED blocks post-build")
     assert_true("blocking verification receipt(s) not VERIFIED" in r_same_pb.stderr, "same-tree block cites NOT_VERIFIED receipt")
@@ -64,7 +64,7 @@ def _test_v3_r2_hardening_e2e(tmp_root):
     v2_src = v1_src + "\ndef fix():\n    return 2\n"
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write(v2_src)
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "r2-hard R2 fixed pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", "true"]).returncode, 0, "r2-hard R2 fixed e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", *TRUE_CMD]).returncode, 0, "r2-hard R2 fixed e2e")
     p2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     r2_tree = p2["REVIEWED_TREE"]
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "r2-hard R2 verify-ro")
@@ -91,7 +91,7 @@ def _test_v3_r2_hardening_e2e(tmp_root):
     assert_eq(run(["git", "-C", wt, "branch", "-D", "decoy-led"]).returncode, 0, "delete decoy-led")
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--from-reviewed"]).returncode, 0, "r2-hard R3 snapshot")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "r2-hard R3 pre-build")
-    cross_gen_cmd = f"import subprocess, sys; [subprocess.run([sys.executable,'-B',*c], check=True) for c in ([{TRIAD!r},'pre-build','--ledger',{ledger!r}],[{TRIAD!r},'verify','--ledger',{ledger!r},'--e2e','--name','inner','--','true'],[{TRIAD!r},'prepare-cr','--ledger',{ledger!r}],[{TRIAD!r},'verify-ro','--ledger',{ledger!r}])]; open('app.py','a',encoding='utf-8').write('\\n# xgen\\n')"
+    cross_gen_cmd = f"import subprocess, sys; [subprocess.run([sys.executable,'-B',*c], check=True) for c in ([{TRIAD!r},'pre-build','--ledger',{ledger!r}],[{TRIAD!r},'verify','--ledger',{ledger!r},'--e2e','--name','inner','--',sys.executable,'-c','pass'],[{TRIAD!r},'prepare-cr','--ledger',{ledger!r}],[{TRIAD!r},'verify-ro','--ledger',{ledger!r}])]; open('app.py','a',encoding='utf-8').write('\\n# xgen\\n')"
     assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "xgen", "--", sys.executable, "-c", cross_gen_cmd]).returncode, 2, "cross-gen slow verify exits 2 on gen mismatch")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["RO_VERIFIED_TREE"], "", "cross-gen verify discard revokes new gen RO_VERIFIED_TREE")
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write(v2_src)
@@ -118,7 +118,7 @@ def _test_v3_r2_hardening_e2e(tmp_root):
     assert_eq(run(["git", "-C", wt, "branch", "-D", "decoy-pb2"]).returncode, 0, "delete decoy-pb2")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "r3pol"]).returncode, 0, "reset batch for policy-switch branch drift")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", "true"]).returncode, 0, "r3pol e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", *TRUE_CMD]).returncode, 0, "r3pol e2e")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 0, "r3pol prepare-cr")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "r3pol verify-ro")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 0, "clean post-build before policy-switch branch drift")
@@ -128,14 +128,14 @@ def _test_v3_r2_hardening_e2e(tmp_root):
     assert_eq(run(["git", "-C", wt, "branch", "-D", "decoy-pol"]).returncode, 0, "delete decoy-pol")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "r3inc"]).returncode, 0, "reset batch for cross-gen inconclusive check")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", "true"]).returncode, 0, "r3inc e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", *TRUE_CMD]).returncode, 0, "r3inc e2e")
     p_b1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "r3inc verify-ro")
     assert_eq(_qa_verify(ledger, p_b1["REVIEWED_TREE"], "INCONCLUSIVE", "env timeout on A", name="qa-a").returncode, 0, "record qa-a INCONCLUSIVE on T")
 
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--from-reviewed"]).returncode, 0, "same-tree next gen after qa-a INCONCLUSIVE")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "same-tree pre-build after qa-a INCONCLUSIVE")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", "true"]).returncode, 0, "same-tree e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core", "--", *TRUE_CMD]).returncode, 0, "same-tree e2e")
     p_b2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p_b2["REVIEWED_TREE"], p_b1["REVIEWED_TREE"], "cross-gen INCONCLUSIVE does not deadlock pre-CR prepare-cr on same tree")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "same-tree verify-ro")
@@ -175,32 +175,32 @@ def _test_v3_r3_submodule_pre_freeze_e2e(tmp_root):
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "submodule repo pre-build passes when clean")
     open(dep_file, "a", encoding="utf-8").write("\n# dirty-before-verify\n")
-    r_sub_pre = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-e2e", "--", "true"])
+    r_sub_pre = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-e2e", "--", *TRUE_CMD])
     assert_eq(r_sub_pre.returncode, 2, "pre-freeze verify rejects dirty initialized submodule")
     assert_true("dirty initialized submodule" in r_sub_pre.stderr, "pre-freeze verify stderr cites dirty submodule")
     open(dep_file, "w", encoding="utf-8").write(dep_orig)
 
-    r_sub_mid = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "python3", "-c", "open('dep/app.py','a').write('\\n# dirty-mid\\n')"])
+    r_sub_mid = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", sys.executable, "-c", "open('dep/app.py','a').write('\\n# dirty-mid\\n')"])
     assert_eq(r_sub_mid.returncode, 2, "pre-freeze verify fails and records INCONCLUSIVE if command dirties initialized submodule")
     rp_sub = os.path.join(ledger, "verify-receipts.json")
     recs_mid = json.loads(open(rp_sub, encoding="utf-8").read())
     assert_eq([r["status"] for r in recs_mid if r.get("name") == "sub-mid"], ["INCONCLUSIVE"], "dirty-submodule verify recorded as INCONCLUSIVE")
     open(dep_file, "w", encoding="utf-8").write(dep_orig)
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 2, "cleaning submodule alone cannot pass post-build while sub-mid is INCONCLUSIVE")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "true"]).returncode, 0, "clean retest replaces sub-mid INCONCLUSIVE with VERIFIED")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", *TRUE_CMD]).returncode, 0, "clean retest replaces sub-mid INCONCLUSIVE with VERIFIED")
 
-    r_fail_dirty = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "python3", "-c", "open('dep/app.py','a').write('\\n# diag\\n'); raise SystemExit(1)"])
+    r_fail_dirty = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", sys.executable, "-c", "open('dep/app.py','a').write('\\n# diag\\n'); raise SystemExit(1)"])
     assert_eq(r_fail_dirty.returncode, 2, "failing retest leaving dirty submodule exits 2 and invalidates prior green receipt")
     recs_fd = json.loads(open(rp_sub, encoding="utf-8").read())
     assert_eq([r["status"] for r in recs_fd if r.get("name") == "sub-mid"], ["INCONCLUSIVE"], "failing dirty-submodule retest overwrites prior VERIFIED with INCONCLUSIVE")
     open(dep_file, "w", encoding="utf-8").write(dep_orig)
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 2, "post-build stays blocked after cleaning diagnostic file until clean retest")
     assert_eq(run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--verify-status", "VERIFIED"]).returncode, 2, "record-ledger stays blocked after cleaning diagnostic file until clean retest")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "true"]).returncode, 0, "clean retest recovers VERIFIED after failing dirty-submodule retest")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", *TRUE_CMD]).returncode, 0, "clean retest recovers VERIFIED after failing dirty-submodule retest")
 
     app_path = os.path.join(wt, "app.py")
     app_orig = open(app_path, encoding="utf-8").read()
-    r_mut_root = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "python3", "-c", "open('app.py','a').write('\\n# mut-root\\n')"])
+    r_mut_root = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", sys.executable, "-c", "open('app.py','a').write('\\n# mut-root\\n')"])
     assert_eq(r_mut_root.returncode, 2, "pre-freeze verify mutating parent tracked file exits 2 and records INCONCLUSIVE")
     assert_true("worktree mutated during verification" in r_mut_root.stderr, "root mutation stderr names worktree mutation")
     open(app_path, "w", encoding="utf-8").write(app_orig)
@@ -212,12 +212,12 @@ def _test_v3_r3_submodule_pre_freeze_e2e(tmp_root):
     assert_eq(run(["git", "-C", sub_repo, "commit", "-m", "sub v2"]).returncode, 0, "commit v2 in submodule upstream")
     sub_sha2 = run(["git", "-C", sub_repo, "rev-parse", "HEAD"]).stdout.strip()
     assert_eq(run(["git", "-c", "protocol.file.allow=always", "-C", os.path.join(wt, "dep"), "fetch", "origin"]).returncode, 0, "fetch sub v2 into worktree dep")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "true"]).returncode, 0, "restore clean VERIFIED before submodule commit-switch test")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", *TRUE_CMD]).returncode, 0, "restore clean VERIFIED before submodule commit-switch test")
     r_sub_sw = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "git", "-C", "dep", "checkout", "--detach", sub_sha2])
     assert_eq(r_sub_sw.returncode, 2, "pre-freeze verify switching submodule to another clean commit exits 2 and records INCONCLUSIVE")
     assert_eq(run(["git", "-C", os.path.join(wt, "dep"), "checkout", "--detach", sub_sha1]).returncode, 0, "restore submodule to original commit")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 2, "restoring submodule commit cannot reuse prior VERIFIED without retest")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", "true"]).returncode, 0, "clean verify passes after restoring submodule commit")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "sub-mid", "--", *TRUE_CMD]).returncode, 0, "clean verify passes after restoring submodule commit")
 
     open(dep_file, "a", encoding="utf-8").write("\n# dirty-before-ledger\n")
     r_sub_led = run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--verify-status", "VERIFIED"])
@@ -230,7 +230,7 @@ def _test_v3_r3_submodule_pre_freeze_e2e(tmp_root):
     xgen_sub_dirty = (
         f"import subprocess, sys; [subprocess.run([sys.executable,'-B',*c], check=True) for c in ("
         f"[{TRIAD!r},'pre-build','--ledger',{ledger!r}],"
-        f"[{TRIAD!r},'verify','--ledger',{ledger!r},'--e2e','--name','inner-sub','--','true'],"
+        f"[{TRIAD!r},'verify','--ledger',{ledger!r},'--e2e','--name','inner-sub','--',sys.executable,'-c','pass'],"
         f"[{TRIAD!r},'prepare-cr','--ledger',{ledger!r}],"
         f"[{TRIAD!r},'verify-ro','--ledger',{ledger!r}])]; "
         f"open('dep/app.py','a',encoding='utf-8').write('\\n# xgen-sub\\n')"
@@ -243,7 +243,7 @@ def _test_v3_r3_submodule_pre_freeze_e2e(tmp_root):
     xgen_clean = (
         f"import subprocess, sys; [subprocess.run([sys.executable,'-B',*c], check=True) for c in ("
         f"[{TRIAD!r},'pre-build','--ledger',{ledger!r}],"
-        f"[{TRIAD!r},'verify','--ledger',{ledger!r},'--e2e','--name','inner-clean','--','true'],"
+        f"[{TRIAD!r},'verify','--ledger',{ledger!r},'--e2e','--name','inner-clean','--',sys.executable,'-c','pass'],"
         f"[{TRIAD!r},'prepare-cr','--ledger',{ledger!r}],"
         f"[{TRIAD!r},'verify-ro','--ledger',{ledger!r}])]"
     )
@@ -252,7 +252,7 @@ def _test_v3_r3_submodule_pre_freeze_e2e(tmp_root):
     assert_eq(st_clean["RO_VERIFIED_TREE"], st_clean["REVIEWED_TREE"], "clean cross-gen slow verify preserves valid new-gen RO_VERIFIED_TREE")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "r4conc"]).returncode, 0, "reset batch for concurrent post-build test")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "conc-e2e", "--", "true"]).returncode, 0, "conc-e2e verify")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "conc-e2e", "--", *TRUE_CMD]).returncode, 0, "conc-e2e verify")
     popen_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     p_a = subprocess.Popen([sys.executable, "-B", TRIAD, "post-build", "--ledger", ledger], env=popen_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     p_b = subprocess.Popen([sys.executable, "-B", TRIAD, "post-build", "--ledger", ledger], env=popen_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -341,7 +341,7 @@ def _test_repo_mode_and_brainstorm(tmp_root):
     open(allowed, "w", encoding="utf-8").write("app.py\n")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\ndef mul(a, b):\n    return a * b\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "brainstorm task pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e", "--", "true"]).returncode, 0, "brainstorm task verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "e2e", "--", *TRUE_CMD]).returncode, 0, "brainstorm task verify --e2e")
     p1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--repo-mode", "brownfield", "--json"]).stdout)
     assert_eq(p1["REPO_MODE"], "brownfield", "prepare-cr --repo-mode overrides REPO_MODE to brownfield")
     # Ephemeral brainstorm overrides during frozen CR (e.g. Step 2 of 4-step controlled reset) succeed without mutating confirmed state.json

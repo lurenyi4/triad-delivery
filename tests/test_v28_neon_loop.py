@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 
-from test_helpers import TRIAD, assert_eq, assert_true, fill_slots, git_commit, run
+from test_helpers import FALSE_CMD, TRIAD, TRUE_CMD, assert_eq, assert_true, fill_slots, git_commit, run
 
 
 def _make_git_repo(repo_dir):
@@ -120,7 +120,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\ndef sub(a, b):\n    return a - b\n")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "Cycle 1 R1 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "ok1", "--", "true"]).returncode, 0, "Cycle 1 R1 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "ok1", "--", *TRUE_CMD]).returncode, 0, "Cycle 1 R1 verify --e2e")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--no-ontology"]).returncode, 2, "prepare-cr rejects removed --no-ontology flag")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["ONTOLOGY_ENABLED"], True, "status always reports ONTOLOGY_ENABLED=True")
 
@@ -162,7 +162,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     assert_true("TREE_PRE_BUILD" in r_skip_r2.stderr, "post-snapshot premature prepare-cr names unset TREE_PRE_BUILD")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\ndef mul(a, b):\n    return a * b\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "Cycle 1 R2 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "ok2", "--", "true"]).returncode, 0, "Cycle 1 R2 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "ok2", "--", *TRUE_CMD]).returncode, 0, "Cycle 1 R2 verify --e2e")
     p2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p2["SCOPE"], "dual", "Cycle 1 R2 prepare-cr defaults to dual")
     assert_eq(p2["REVIEW_MODE"], "R2_3WAY_FOCUSED_FULL_ONTO", "Cycle 1 R2 reports REVIEW_MODE=R2_3WAY_FOCUSED_FULL_ONTO")
@@ -194,7 +194,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     st_g2 = json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)
     assert_eq(st_g2["PRE_FIX_TREE"], c1_tree, "Cycle 2 R1 explicit --round 1 & repeated pre-build preserve PRE_FIX_TREE")
     assert_eq(st_g2["GPT_BASE_TREE"], c1_tree, "Cycle 2 R1 explicit --round 1 & repeated pre-build preserve GPT_BASE_TREE")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g2r1", "--", "true"]).returncode, 0, "Cycle 2 R1 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g2r1", "--", *TRUE_CMD]).returncode, 0, "Cycle 2 R1 verify --e2e")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full"]).returncode, 2, "Cycle 2 R1 rejects --scope full because GPT PRE_FIX_TREE is active")
     p_g2r1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p_g2r1["SCOPE"], "dual", "Cycle 2 R1 defaults to dual focused+full")
@@ -220,7 +220,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1"]).returncode, 2, "Cycle 2 R2 blocks pre-build --round 1 without fresh reset --batch")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\ndef pow2(a):\n    return a * a\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "Cycle 2 R2 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g2r2", "--", "true"]).returncode, 0, "Cycle 2 R2 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g2r2", "--", *TRUE_CMD]).returncode, 0, "Cycle 2 R2 verify --e2e")
     p_g2r2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     fill_slots(p_g2r2["HANDOFF_FOCUSED"], "N2: pow2 fix")
     assert_eq(run([TRIAD, "check-handoff", "--ledger", ledger]).returncode, 0, "Cycle 2 R2 check-handoff passes")
@@ -236,7 +236,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     assert_eq(g3["GPT_BASE_TREE"], p_g2r2["REVIEWED_TREE"], "Cycle 3 GPT_BASE_TREE anchored to Cycle 2 converged REVIEWED_TREE")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "Cycle 3 R1 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g3r1", "--", "true"]).returncode, 0, "Cycle 3 R1 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g3r1", "--", *TRUE_CMD]).returncode, 0, "Cycle 3 R1 verify --e2e")
     p_g3 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     fill_slots(p_g3["HANDOFF_FOCUSED"], "G2: early edit")
     assert_eq(run([TRIAD, "check-handoff", "--ledger", ledger]).returncode, 0, "Cycle 3 R1 check-handoff passes")
@@ -251,7 +251,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "tag-g2"]).returncode, 0, "Controlled Reset pre-build with tag-g2 succeeds")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["GPT_BASE_TREE"], "", "Controlled Reset clears stale GPT_BASE_TREE")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst", "--", "true"]).returncode, 0, "Controlled Reset verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst", "--", *TRUE_CMD]).returncode, 0, "Controlled Reset verify --e2e")
     p_rst = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p_rst["SCOPE"], "full", "Controlled Reset clears PRE_FIX_TREE and defaults prepare-cr to full")
     assert_true(os.path.isfile(p_rst["HANDOFF_ONTO"]) and "RESUME_ONTO" not in p_rst, "Controlled Reset emits fresh HANDOFF_ONTO")
@@ -269,10 +269,10 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     assert_eq(st_g5_guard["GPT_BASE_TREE"], g5["GPT_BASE_TREE"], "blocked batch attempts preserve GPT_BASE_TREE")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "g2"]).returncode, 0, "Controlled Reset --batch g2 does not collide with ':g2:1'")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst-g2", "--", "true"]).returncode, 0, "g2 batch verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst-g2", "--", *TRUE_CMD]).returncode, 0, "g2 batch verify --e2e")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 0, "g2 batch prepare-cr")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "tag"]).returncode, 0, "Controlled Reset --batch tag is not falsely blocked by tag-g2")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst-tag", "--", "true"]).returncode, 0, "tag batch verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst-tag", "--", *TRUE_CMD]).returncode, 0, "tag batch verify --e2e")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 0, "tag batch prepare-cr")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "tag batch verify-ro")
 
@@ -284,7 +284,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     st_g6_rst = json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)
     assert_eq(st_g6_rst["GPT_BASE_TREE"], "", "inherited Controlled Reset in Cycle 6 R1 clears GPT_BASE_TREE")
     assert_eq(st_g6_rst["PRE_FIX_TREE"], "", "inherited Controlled Reset in Cycle 6 R1 clears PRE_FIX_TREE")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g6-rst", "--", "true"]).returncode, 0, "Cycle 6 inherited reset verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "g6-rst", "--", *TRUE_CMD]).returncode, 0, "Cycle 6 inherited reset verify --e2e")
     p_g6_rst = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p_g6_rst["SCOPE"], "full", "Cycle 6 inherited reset defaults prepare-cr to full")
     assert_true(os.path.isfile(p_g6_rst["HANDOFF_ONTO"]) and "RESUME_ONTO" not in p_g6_rst, "Cycle 6 inherited reset emits fresh HANDOFF_ONTO")
@@ -293,7 +293,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger]).returncode, 0, "R2 snapshot-pre-fix")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\nR2_STEP = 2\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "R2 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r2-ok", "--", "true"]).returncode, 0, "R2 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r2-ok", "--", *TRUE_CMD]).returncode, 0, "R2 verify --e2e")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 0, "R2 prepare-cr")
 
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger]).returncode, 0, "R3 snapshot-pre-fix")
@@ -302,7 +302,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     assert_eq(r_eq_down.returncode, 2, "pre-build --round 2 after R2->R3 snapshot-pre-fix blocks downgrading back to last_prepared_round=2")
     assert_true("last_prepared_round" in r_eq_down.stderr, "equal-round downgrade stderr names last_prepared_round")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "R3 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r3-ok", "--", "true"]).returncode, 0, "R3 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r3-ok", "--", *TRUE_CMD]).returncode, 0, "R3 verify --e2e")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 0, "R3 prepare-cr")
 
     r_down = run([TRIAD, "pre-build", "--ledger", ledger, "--round", "2"])
@@ -316,7 +316,7 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
         assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["LOCAL_CLOSING_ROUND"], r_loc, f"LOCAL_CLOSING_ROUND locked to {r_loc}")
         open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write(f"\nR{r_loc}_LOC = {r_loc}\n")
         assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, f"R{r_loc} plain pre-build honors LOCAL_CLOSING_ROUND={r_loc}")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", f"r{r_loc}-ok", "--", "true"]).returncode, 0, f"R{r_loc} verify --e2e")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", f"r{r_loc}-ok", "--", *TRUE_CMD]).returncode, 0, f"R{r_loc} verify --e2e")
         assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 0, f"R{r_loc} prepare-cr")
         assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["LOCAL_CLOSING_ROUND"], 0, f"R{r_loc} prepare-cr consumes LOCAL_CLOSING_ROUND")
         if r_loc == 4:
@@ -326,7 +326,25 @@ def _test_neon_loop_and_gpt_cycle_e2e(tmp_root):
     assert_eq(r_r6_loc.returncode, 2, "R5 local circuit-breaker hard-blocks round 6 even with --local-closing")
     assert_true("R5 local circuit-breaker" in r_r6_loc.stderr, "R5 local breaker stderr names R5 local circuit-breaker")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "6", "--local-closing"]).returncode, 2, "pre-build --round 6 --local-closing blocked by R5 local breaker")
-    assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--allow-after-breaker"]).returncode, 0, "snapshot-pre-fix --allow-after-breaker overrides R5 local breaker when approved")
+    assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--allow-after-breaker"]).returncode, 0, "snapshot-pre-fix --allow-after-breaker overrides R5 local breaker and unlocks R6-R10")
+    st_r6 = json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)
+    assert_eq(st_r6["LOCAL_CLOSING_LIMIT"], 10, "approving R5 checkpoint unlocks LOCAL_CLOSING_LIMIT=10 (next checkpoint at R10)")
+    assert_eq(st_r6["LOCAL_CLOSING_ROUND"], 6, "snapshot-pre-fix --allow-after-breaker locks LOCAL_CLOSING_ROUND=6")
+    for r_loc2 in (6, 7, 10):
+        if r_loc2 > 6:
+            extra_r = ["--round", str(r_loc2)] if r_loc2 == 10 else []
+            assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, *extra_r]).returncode, 2, f"bare snapshot-pre-fix before R{r_loc2} still requires --local-closing")
+            s_loc2 = json.loads(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--local-closing", *extra_r, "--json"]).stdout)
+            assert_eq(s_loc2["ROUND"], r_loc2, f"R{r_loc2} auto-continues via --local-closing within unlocked R6-R10 window")
+        open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write(f"\nR{r_loc2}_WIN = {r_loc2}\n")
+        assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, f"R{r_loc2} plain pre-build honors unlocked local-closing window")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", f"r{r_loc2}-ok", "--", *TRUE_CMD]).returncode, 0, f"R{r_loc2} verify --e2e")
+        assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 0, f"R{r_loc2} prepare-cr")
+    r_r11_loc = run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--local-closing"])
+    assert_eq(r_r11_loc.returncode, 2, "R10 local circuit-breaker pauses at 10-round checkpoint (blocks round 11)")
+    assert_true("R10 local circuit-breaker" in r_r11_loc.stderr, "R10 local breaker stderr names R10 local circuit-breaker")
+    assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--allow-after-breaker"]).returncode, 0, "snapshot-pre-fix --allow-after-breaker unlocks R11-R15 after R10 checkpoint")
+    assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["LOCAL_CLOSING_LIMIT"], 15, "approving R10 checkpoint unlocks LOCAL_CLOSING_LIMIT=15")
 
     assert_eq(run([TRIAD, "cleanup", "--ledger", ledger, "--skip-ledger", "--force"]).returncode, 0, "cleanup neon-loop worktree")
     assert_true(not os.path.exists(wt) and not os.path.exists(ledger), "cleanup removed neon-loop worktree and ledger")
@@ -341,9 +359,9 @@ def _test_v29_e2e_gate_and_always_on_ontology(tmp_root):
     open(allowed, "w", encoding="utf-8").write("app.py\n")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\ndef inc(x):\n    return x + 1\n")
 
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--repro", "--e2e", "--name", "bad-mix", "--", "false"]).returncode, 2, "verify rejects --repro combined with --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--repro", "--e2e", "--name", "bad-mix", "--", *FALSE_CMD]).returncode, 2, "verify rejects --repro combined with --e2e")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "v2.9 R1 pre-build")
-    v_unit = json.loads(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit", "--json", "--", "true"]).stdout)
+    v_unit = json.loads(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit", "--json", "--", *TRUE_CMD]).stdout)
     assert_eq(v_unit["VERIFY_KIND"], "check", "plain verify records VERIFY_KIND=check")
 
     r_no_e2e = run([TRIAD, "post-build", "--ledger", ledger])
@@ -365,16 +383,16 @@ def _test_v29_e2e_gate_and_always_on_ontology(tmp_root):
     open(rp, "w", encoding="utf-8").write(json.dumps(recs))
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 2, "legacy receipt without kind field treated as non-E2E check")
 
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "shared", "--", "false"]).returncode, 1, "failing unit check with shared name")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "shared", "--", "true"]).returncode, 0, "passing E2E with same name")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "shared", "--", *FALSE_CMD]).returncode, 1, "failing unit check with shared name")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "shared", "--", *TRUE_CMD]).returncode, 0, "passing E2E with same name")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 2, "passing E2E does NOT overwrite failing check receipt of the same name")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "re-pre-build before failed-E2E check")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core-e2e", "--", "false"]).returncode, 1, "failing --e2e verify exits non-zero")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core-e2e", "--", *FALSE_CMD]).returncode, 1, "failing --e2e verify exits non-zero")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger, "--allow-no-e2e"]).returncode, 2, "--allow-no-e2e never bypasses failed E2E receipt")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "re-pre-build clears failed receipt generation")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger, "--allow-no-verify"]).returncode, 0, "0-receipt post-build --allow-no-verify locks vfp")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit-only", "--", "true"]).returncode, 0, "add unit-only receipt after vfp")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit-only", "--", *TRUE_CMD]).returncode, 0, "add unit-only receipt after vfp")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger]).returncode, 2, "prepare-cr blocks unit-only receipt after allow-no-verify vfp")
     p_ex = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--allow-no-e2e", "--json"]).stdout)
     assert_eq(p_ex["AUTO_POST_BUILT"], True, "prepare-cr --allow-no-e2e re-runs execute_post_build when exemption not yet persisted")
@@ -388,11 +406,11 @@ def _test_v29_e2e_gate_and_always_on_ontology(tmp_root):
     assert_eq(r_led_ex["VERIFY_STATUS"], "VERIFIED", "record-ledger derives VERIFIED when allow_no_e2e_tree is persisted")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "e2e-check"]).returncode, 0, "reset pre-build clears allow_no_e2e_tree")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "shared", "--", "true"]).returncode, 0, "shared unit check verify")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "shared", "--", *TRUE_CMD]).returncode, 0, "shared unit check verify")
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 2, "cleared allow_no_e2e_tree blocks post-build until E2E runs")
-    v_e2e = json.loads(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "shared", "--json", "--", "true"]).stdout)
+    v_e2e = json.loads(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "shared", "--json", "--", *TRUE_CMD]).stdout)
     assert_eq(v_e2e["VERIFY_KIND"], "e2e", "verify --e2e emits VERIFY_KIND=e2e")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "shared", "--", "true"]).returncode, 0, "re-running check with same name preserves E2E receipt")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "shared", "--", *TRUE_CMD]).returncode, 0, "re-running check with same name preserves E2E receipt")
     pb_ok = json.loads(run([TRIAD, "post-build", "--ledger", ledger, "--json"]).stdout)
     assert_eq(pb_ok["E2E_RECEIPTS"], 1, "post-build preserves VERIFIED E2E receipt alongside same-named check")
     assert_eq(pb_ok["VERIFY_RECEIPTS"], 2, "post-build counts both check and e2e receipts with same name")

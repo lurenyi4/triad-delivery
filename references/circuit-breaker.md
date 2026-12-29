@@ -11,16 +11,16 @@ Before writing the post-R1 fix pass (entering R2), before any post-R2 fix pass, 
 
 ## 2. Tiered Hard Circuit-Breaker Triggers & Stop Rules
 
-**Auto-continue without interrupting the user** for **Class B (Independent Isolated/Boundary Fixes)** with an unambiguous minimal fix (applying §1 `Attack the Premise` first) through R3, and across R4–R5 via `python3 -B "$SKILL_DIR/scripts/triad" snapshot-pre-fix --local-closing` whenever overall architecture and goal remain sound (0 Class A structural whack-a-mole and 0 Class C policy/contract ambiguity).
+**Auto-continue without interrupting the user** for **Class B (Independent Isolated/Boundary Fixes)** with an unambiguous minimal fix (applying §1 `Attack the Premise` first) through R3, and across the active 5-round checkpoint window (`R4–R5`, then `R6–R10`, `R11–R15`, ... after each checkpoint approval) via `python3 -B "$SKILL_DIR/scripts/triad" snapshot-pre-fix --local-closing` whenever overall architecture and goal remain sound (0 Class A structural whack-a-mole and 0 Class C policy/contract ambiguity).
 
 **Halt automatic repair immediately** when ANY occurs:
 1. **Class A Structural / Architectural Blocker (R2 Divergence or R3 Limit `MAX_AUTO_ROUNDS = 3`)**: Confirmed P0/P1 defects exhibit a structural whack-a-mole pattern (clustered around one flawed data shape, state model, ownership boundary, or hidden premise) or challenge overall architecture, contracts, or construction goal and remain unresolved at R3.
 2. **Class C Policy / Contract Ambiguity**: Blocked at any round by an undecided product policy, scope trade-off, or unverified external contract requiring human judgment.
-3. **Internal R5 Hard Limit (`MAX_LOCAL_AUTO_ROUNDS = 5`)**: Round 5 STILL ends with `>=1` real P0/P1 -> **HALT** (`--breaker r5_local`).
+3. **5-Round Local Checkpoints (`LOCAL_CHECKPOINT_STEP = 5`: R5, R10, ...)**: Remind/pause ONLY at every 5th round (`R5`, `R10`, ... — NOT on every single round after R5) if real P0/P1 still remains (`--breaker r5_local` / `r10_local`). Once the user approves continuing (`--allow-after-breaker`), `scripts/triad` unlocks the next 5-round local-closing window (`R6–R10`, then `R11–R15`, ...) so Class B fixes auto-continue via `--local-closing` without interrupting again until the next 5-round checkpoint.
 4. **External GPT Cycle Limit**: External GPT cycle reaches `ext_round > 3` (`next-gpt-cycle` blocks `ext_round > 3` unless `--allow-after-breaker` after explicit user approval).
 
 **Three Hard Stops After Breaker**:
-- Do NOT exceed the active breaker (`round > 3` without `--local-closing` when Class B eligible, `round > 5` hard limit, or `ext_round > 3`) or reset round counters without explicit user approval (`scripts/triad` blocks `round > 3` unless `--local-closing` for rounds 4–5 or `--allow-after-breaker`, and hard-blocks `round > 5` and `ext_round > 3` unless `--allow-after-breaker`).
+- Do NOT exceed the active breaker (`round > 3` without `--local-closing` when Class B eligible, the active 5-round checkpoint `R5`/`R10`/..., or `ext_round > 3`) or reset round counters without explicit user approval (`scripts/triad` blocks `round > 3` unless `--local-closing` within `LOCAL_CLOSING_LIMIT` or `--allow-after-breaker`, and pauses at each 5-round checkpoint `5, 10, ...` until `--allow-after-breaker` unlocks the next 5-round window).
 - Do NOT edit code, expand `$ALLOWED_FILES_FILE`, or raise ratchets without user approval.
 - Do NOT dump raw reviewer logs on the user without root-cause synthesis.
 
@@ -30,11 +30,11 @@ Before writing the post-R1 fix pass (entering R2), before any post-R2 fix pass, 
 
 Classify verified cross-round blockers in read-only mode:
 - **Class A (Structural Whack-a-Mole)**: Defects cluster around one flawed data shape, state machine, ownership boundary, or hidden premise -> HALT and proceed to §4 Reframe.
-- **Class B (Independent Long-Tail / Isolated Boundary Fix)**: Core design & goal are sound; 1–2 isolated edge/boundary spots have unambiguous minimal fixes -> **auto-continue** through R5 (`--local-closing` for R4–R5) without pausing to ask the user; escalate only if R5 limit is exhausted.
+- **Class B (Independent Long-Tail / Isolated Boundary Fix)**: Core design & goal are sound; 1–2 isolated edge/boundary spots have unambiguous minimal fixes -> **auto-continue** within the active 5-round window (`--local-closing` for R4–R5, then R6–R10 after R5 approval, etc.) without pausing on intermediate rounds; remind the user only at 5-round checkpoints (`R5`, `R10`, ...).
 - **Class C (Ambiguous Requirement / External Contract)**: Blocked by undecided product policy or unverified external contract -> HALT and present neutral policy choices to the user.
 
-**Exhausted Quota Escalation (At R3 Class A or R5 Hard Limit)**:
-- Offer only **(1) Halt delivery & record risks** or **(2) Split remaining blocker into a separate tracked fix** (or explicit user-approved `--allow-after-breaker` only if user requests an exception). Never offer shipping broken code as a routine option (only as an explicit user-accepted exception with prominently listed unverified/failed items).
+**Checkpoint / Quota Escalation (At R3 Class A or R5/R10 Local Checkpoint)**:
+- Offer **(1) Continue next 5-round local-closing window (`--allow-after-breaker` for Class B at R5/R10)**, **(2) Halt delivery & record risks**, or **(3) Split remaining blocker into a separate tracked fix**. Never offer shipping broken code as a routine option (only as an explicit user-accepted exception with prominently listed unverified/failed items).
 
 ## 4. Class A Zero-Sunk-Cost Reframe & Controlled Reset
 
@@ -42,13 +42,13 @@ Classify verified cross-round blockers in read-only mode:
 2. **Optional Fresh Diagnosis (Max 1 per task)**: If anchored, spawn 1 **fresh blank-context** native Neon `research` subagent (`Model: inherit`, zero inherited conversation history) with the repo-only `GLOBAL_REFRAME_DIAGNOSIS` template below (pass ONLY `repo=<abs path>`, `Repo Mode`, and optional `Ultimate Goal`). On return, immediately run `python3 -B "$SKILL_DIR/scripts/triad" verify-ro --ledger "$LEDGER_DIR"`. If it returns `LOCAL_CLOSING_ONLY`, fall back to Class B.
 3. **Present 2-Option Decision Card** (concise format):
    - **Option A (Revert & Reframe)**: Shared root cause (`file:line`), simpler global design, exact patches to revert, scope/contract impact.
-   - **Option B (Local Close / Halt)**: Next pass (if at R2) or Halt / Split follow-up (if at R3 global or R5 local limit).
+   - **Option B (Local Close / Halt)**: Next pass (if at R2), next 5-round checkpoint window (if Class B at R5/R10), or Halt / Split follow-up (if at R3 global).
 
 ### 4-Step Controlled Reset (Only After User Approves Option A)
 1. Record the retired route + evidence in `$LEDGER_DIR/plan/decision-history.md`; update `$LEDGER_DIR/plan/spec.md` in place if it exists.
 2. Revert only the discarded task patches after `WORKTREE_BASE_SHA` (preserve earlier branch commits). If one-way-door contracts changed, run a single-pass direction brainstorm via [architecture-plan.md](./architecture-plan.md) (`prepare-brainstorm` -> read-only Opus `xhigh`/Codex -> Neon synthesis) to re-lock direction once before coding.
 3. Update `$ALLOWED_FILES_FILE`, implement fresh directly in main chat, and pass Step 2 (`python3 -B "$SKILL_DIR/scripts/triad" pre-build --ledger "$LEDGER_DIR" --round 1 --batch p1`, then `verify`, `hygiene` and `post-build`).
-4. Run `python3 -B "$SKILL_DIR/scripts/triad" prepare-cr --ledger "$LEDGER_DIR" --scope full` and restart the native Neon subagent loop from R1 (capped at 3 internal rounds for global/architectural blockers, or 5 when local-closing applies).
+4. Run `python3 -B "$SKILL_DIR/scripts/triad" prepare-cr --ledger "$LEDGER_DIR" --scope full` and restart the native Neon subagent loop from R1 (capped at 3 internal rounds for global/architectural blockers, or 5-round checkpoints R5/R10/... when local-closing applies).
 
 ### `GLOBAL_REFRAME_DIAGNOSIS` Template (Class-A Only, Repo-Only Ontological Framing)
 

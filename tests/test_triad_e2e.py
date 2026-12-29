@@ -17,7 +17,10 @@ TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
 if TESTS_DIR not in sys.path:
     sys.path.insert(0, TESTS_DIR)
 
-from test_helpers import REAL_SKILL, SCRIPTS, TRIAD, assert_eq, assert_true, fill_slots, git_commit, run
+from test_helpers import (
+    FALSE_CMD, IS_LINK_OR_REPARSE, REAL_SKILL, SCRIPTS, TRIAD, TRUE_CMD,
+    assert_eq, assert_true, fill_slots, get_bash, git_commit, make_dir_link, rm_dir_link, run,
+)
 from test_hygiene_and_stats import (
     run_hygiene_matrix,
     run_ledger_and_stats_tests,
@@ -28,6 +31,7 @@ from test_v24_observability import run_v24_observability_tests
 from test_v28_neon_loop import run_v28_neon_loop_tests
 from test_v3_qa import run_v3_qa_tests
 from test_v31_goal_first import run_v31_goal_first_tests
+from test_win_compat import run_win_compat_tests
 
 
 def scan_syntax_and_ratchet(root_dirs, skill_root, frozen_py_limits):
@@ -40,19 +44,19 @@ def scan_syntax_and_ratchet(root_dirs, skill_root, frozen_py_limits):
                 if d in (".git", "__pycache__"):
                     continue
                 d_path = os.path.join(dp, d)
-                if os.path.islink(d_path):
+                if IS_LINK_OR_REPARSE(d_path):
                     raise AssertionError(f"FAIL: symlinked directory forbidden: {os.path.relpath(d_path, skill_root)}")
                 kept_dirs.append(d)
             dns[:] = kept_dirs
             for fn in sorted(fns):
                 fp = os.path.join(dp, fn)
                 rel = os.path.relpath(fp, skill_root)
-                if os.path.islink(fp):
+                if IS_LINK_OR_REPARSE(fp):
                     raise AssertionError(f"FAIL: symlinked file forbidden: {rel}")
                 if not os.path.isfile(fp):
                     continue
                 if fn.endswith(".sh"):
-                    assert_eq(run(["/bin/bash", "-n", fp]).returncode, 0, f"/bin/bash -n {rel}")
+                    assert_eq(run([get_bash(), "-n", fp]).returncode, 0, f"bash -n {rel}")
                     checked_sh.append(rel)
                 elif fn.endswith(".py") or rel == os.path.join("scripts", "triad"):
                     with open(fp, encoding="utf-8") as fh:
@@ -209,6 +213,7 @@ def run_e2e():
         run(["git", "add", "."], cwd=repo)
         assert_eq(git_commit(repo, "-m", "init").returncode, 0, "initial commit")
 
+        run_win_compat_tests(triad_mod, tmp_root, repo)
         run_multi_checkout_isolation_tests(triad_mod, tmp_root, repo)
         run_v23_feedforward_and_escapes_tests(tmp_root)
         run_v24_observability_tests(triad_mod, tmp_root)
@@ -226,16 +231,18 @@ def run_e2e():
         ledger, wt, allowed = init_data["LEDGER_DIR"], init_data["WORKTREE_DIR"], init_data["ALLOWED_FILES_FILE"]
         base_sha, master_sha = init_data["WORKTREE_BASE_SHA"], init_data["MASTER_BASE_SHA"]
 
-        r_repro_ok = run([TRIAD, "verify", "--ledger", ledger, "--repro", "--name", "bug-repro", "--json", "--", "python3", "-c", "import app, sys; assert hasattr(app, 'sub'), 'REPRO_BEFORE_SUB'"])
+        r_repro_ok = run([TRIAD, "verify", "--ledger", ledger, "--repro", "--name", "bug-repro", "--json", "--", sys.executable, "-c", "import app, sys; assert hasattr(app, 'sub'), 'REPRO_BEFORE_SUB'"])
         assert_eq(r_repro_ok.returncode, 0, "verify --repro captures behavioral red-before-green failure on pre-fix base tree")
         assert_eq(json.loads(r_repro_ok.stdout)["VERIFY_STATUS"], "REPRO_CONFIRMED", "repro receipt status is REPRO_CONFIRMED")
-        r_repro_bad = run([TRIAD, "verify", "--ledger", ledger, "--repro", "--name", "bad-repro", "--", "python3", "-c", "import app; assert app.add(1, 2) == 3"])
+        r_repro_bad = run([TRIAD, "verify", "--ledger", ledger, "--repro", "--name", "bad-repro", "--", sys.executable, "-c", "import app; assert app.add(1, 2) == 3"])
         assert_eq(r_repro_bad.returncode, 2, "verify --repro fails fast when repro command exits 0")
 
         sym_ledger = os.path.join(tmp_root, "sym-ledger")
-        os.symlink(ledger, sym_ledger)
-        assert_eq(run([TRIAD, "status", "--ledger", sym_ledger]).returncode, 2, "resolve_ledger rejects symlinked --ledger")
-        os.unlink(sym_ledger)
+        make_dir_link(ledger, sym_ledger)
+        try:
+            assert_eq(run([TRIAD, "status", "--ledger", sym_ledger]).returncode, 2, "resolve_ledger rejects symlinked --ledger")
+        finally:
+            rm_dir_link(sym_ledger)
 
         st_data = json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)
         assert_eq(st_data["MASTER_BASE_SHA"], master_sha, "triad status exposes MASTER_BASE_SHA")
@@ -248,7 +255,7 @@ def run_e2e():
         r_zero_v = run([TRIAD, "post-build", "--ledger", ledger])
         assert_eq(r_zero_v.returncode, 2, "post-build blocks when 0 receipts exist on TREE_PRE_BUILD")
         assert_true("no VERIFIED receipt" in r_zero_v.stderr, "post-build zero-receipt stderr names missing VERIFIED receipt")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "badcmd", "--status", "VERIFIED", "--", "false"]).returncode, 2, "verify rejects --status VERIFIED in command mode")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "badcmd", "--status", "VERIFIED", "--", *FALSE_CMD]).returncode, 2, "verify rejects --status VERIFIED in command mode")
         assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "badart", "--record-only", "--status", "VERIFIED", "--summary", "x", "--artifact", "/tmp/ephemeral.png"]).returncode, 2, "verify rejects /tmp artifact path")
         assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "badart2", "--record-only", "--status", "VERIFIED", "--summary", "x", "--artifact", os.path.dirname(ledger)]).returncode, 2, "verify rejects .agent-ledgers ancestor artifact path")
         assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "entrypoint", "--record-only", "--status", "INCONCLUSIVE", "--summary", "staging unreachable"]).returncode, 0, "verify --record-only records INCONCLUSIVE receipt")
@@ -256,21 +263,21 @@ def run_e2e():
         assert_eq(run([TRIAD, "post-build", "--ledger", ledger, "--allow-no-verify"]).returncode, 2, "--allow-no-verify never bypasses an INCONCLUSIVE receipt")
 
         proof_cmd = f"import app; assert app.sub(5, 2) == 3; print('OK_PROOF', {ledger!r}, {ledger + '/state.json'!r}, 'decision-history.md', 'fix-delta.patch', 'VERIFIED_FIXED')"
-        r_vok = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "entrypoint", "--json", "--", "python3", "-c", proof_cmd])
+        r_vok = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "entrypoint", "--json", "--", sys.executable, "-c", proof_cmd])
         assert_eq(r_vok.returncode, 0, f"triad verify --e2e executes real command and records VERIFIED (stderr={r_vok.stderr.strip()})")
         vok_out = json.loads(r_vok.stdout)
         assert_eq(vok_out["VERIFY_STATUS"], "VERIFIED", "verify receipt status is VERIFIED")
         assert_eq(vok_out["VERIFY_KIND"], "e2e", "verify --e2e records VERIFY_KIND=e2e")
-        r_late_repro = run([TRIAD, "verify", "--ledger", ledger, "--repro", "--name", "late-repro", "--", "false"])
+        r_late_repro = run([TRIAD, "verify", "--ledger", ledger, "--repro", "--name", "late-repro", "--", *FALSE_CMD])
         assert_eq(r_late_repro.returncode, 2, "verify --repro rejects post-verification repro on already-verified tree")
 
         with open(os.path.join(wt, "test_app.py"), "a", encoding="utf-8") as fh:
             fh.write("\n@pytest.mark.skip\ndef test_skip():\n    x = 1  # noqa\n")
         with open(allowed, "a", encoding="utf-8") as fh:
             fh.write("test_app.py\n")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "driftcheck", "--", "true"]).returncode, 2, "verify rejects drifted worktree before pre-build")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "driftcheck", "--", *TRUE_CMD]).returncode, 2, "verify rejects drifted worktree before pre-build")
         assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "pre-build with planted skipped test and noqa")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "planted", "--", "true"]).returncode, 0, "record VERIFIED E2E receipt on planted-smell tree")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "planted", "--", *TRUE_CMD]).returncode, 0, "record VERIFIED E2E receipt on planted-smell tree")
         r_hyg_blk = run([TRIAD, "post-build", "--ledger", ledger])
         assert_eq(r_hyg_blk.returncode, 2, "post-build hard-blocks skipped_test and lint_suppression via integrated diff-hygiene")
         assert_true("skipped_test" in r_hyg_blk.stderr and "lint_suppression" in r_hyg_blk.stderr, "post-build stderr names both skipped_test and lint_suppression")
@@ -280,7 +287,7 @@ def run_e2e():
         with open(allowed, "w", encoding="utf-8") as fh:
             fh.write("app.py\nlegacy_shrink.py\n")
         assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "R1 clean pre-build")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "entrypoint", "--", "python3", "-c", proof_cmd]).returncode, 0, "R1 verify --e2e command passes on clean tree")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "entrypoint", "--", sys.executable, "-c", proof_cmd]).returncode, 0, "R1 verify --e2e command passes on clean tree")
         pb_r1 = json.loads(run([TRIAD, "post-build", "--ledger", ledger, "--json"]).stdout)
         assert_eq(pb_r1["E2E_RECEIPTS"], 1, "R1 post-build reports E2E_RECEIPTS=1")
 
@@ -331,7 +338,7 @@ def run_e2e():
         with open(os.path.join(wt, "app.py"), "a", encoding="utf-8") as fh:
             fh.write("\ndef mul(a, b):\n    return a * b\n")
         assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "R2 pre-build")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r2-ok", "--", "true"]).returncode, 0, "R2 verify --e2e")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r2-ok", "--", *TRUE_CMD]).returncode, 0, "R2 verify --e2e")
         assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full"]).returncode, 2, "prepare-cr rejects --scope full while repair PRE_FIX_TREE is active")
         p2_dual = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "dual", "--json"]).stdout)
         assert_eq(p2_dual["AUTO_POST_BUILT"], True, "prepare-cr auto-chains post-build when VERIFIED_FP_FILE is unset")
@@ -343,7 +350,7 @@ def run_e2e():
         assert_true("(STAGE_1_FOCUSED)" in foc_txt and "app.py" in foc_txt, "dual renders STAGE_1_FOCUSED with auto fix_delta=app.py")
 
         assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "focused-only"]).returncode, 2, "prepare-cr rejects removed --scope focused-only")
-        assert_eq(run(["bash", os.path.join(SCRIPTS, "cr-lifecycle.sh"), "prepare-cr-focused"]).returncode, 2, "cr-lifecycle.sh rejects removed prepare-cr-focused")
+        assert_eq(run([get_bash(), os.path.join(SCRIPTS, "cr-lifecycle.sh"), "prepare-cr-focused"]).returncode, 2, "cr-lifecycle.sh rejects removed prepare-cr-focused")
         hf_foc = p2_dual["HANDOFF_FOCUSED"]
         assert_true("Simplified Chinese" in foc_txt and os.path.isfile(hf_foc), "dual focused handoff requires Simplified Chinese")
         r_foc_unfilled = run([TRIAD, "check-handoff", "--ledger", ledger])
@@ -369,7 +376,7 @@ def run_e2e():
         assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger]).returncode, 2, "snapshot-pre-fix without --from-reviewed refuses to snapshot already-edited worktree")
         assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--from-reviewed"]).returncode, 0, "R3 snapshot-pre-fix --from-reviewed anchors PRE_FIX_TREE to prior REVIEWED_TREE and advances to round 3")
         assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "R3 pre-build succeeds")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r3-ok", "--", "true"]).returncode, 0, "R3 verify --e2e succeeds")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "r3-ok", "--", *TRUE_CMD]).returncode, 0, "R3 verify --e2e succeeds")
         assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 0, "R3 post-build succeeds")
         p3 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
         assert_eq(p3["SCOPE"], "dual", "repair prepare-cr defaults cleanly to dual (4 seats)")
@@ -390,7 +397,7 @@ def run_e2e():
         st_rst = json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)
         assert_eq(st_rst["PRE_FIX_TREE"], "", "Controlled Reset clears stale PRE_FIX_TREE")
         assert_eq(st_rst["INPUT_FOCUSED_DIR"], "", "Controlled Reset clears stale INPUT_FOCUSED_DIR")
-        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst-ok", "--", "true"]).returncode, 0, "Reset verify --e2e")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst-ok", "--", *TRUE_CMD]).returncode, 0, "Reset verify --e2e")
         assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 0, "Reset post-build")
         p_rst = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
         assert_eq(p_rst["SCOPE"], "full", "after Controlled Reset, prepare-cr defaults cleanly to full")
@@ -453,7 +460,7 @@ def run_e2e():
         for fn in sorted(fns):
             fp = os.path.join(dp, fn)
             rel = os.path.relpath(fp, REAL_SKILL)
-            if fn.endswith((".md", ".tsv")) and not rel.startswith(("docs/", "references/local/")) and rel != "README.md":
+            if fn.endswith((".md", ".tsv")) and not rel.startswith(("docs" + os.sep, "references" + os.sep + "local" + os.sep)) and rel != "README.md":
                 sz = os.path.getsize(fp)
                 lines = sum(1 for _ in open(fp, "rb"))
                 md_total += sz

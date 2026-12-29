@@ -51,12 +51,16 @@ def _git_check_ignore(wt, paths):
     if not paths:
         return set()
     inp = b"\x00".join(os.fsencode(p) for p in paths) + b"\x00"
+    ci_env = {
+        k: v for k, v in clean_git_env().items()
+        if k not in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")
+    }
     res = subprocess.run(
         [
             "git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false",
             "-C", wt, "--no-optional-locks", "check-ignore", "--stdin", "-z",
         ],
-        input=inp, env=clean_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        input=inp, env=ci_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if res.returncode == 0:
         return {os.fsdecode(b) for b in res.stdout.split(b"\x00") if b}
@@ -65,7 +69,7 @@ def _git_check_ignore(wt, paths):
     raise RuntimeError(f"git check-ignore failed ({res.returncode}): {res.stderr.decode('utf-8', 'ignore').strip()}")
 
 
-def list_untracked_files(wt, tracked_set=None, is_link_fn=os.path.islink, key_fn=None):
+def list_untracked_files(wt, tracked_set=None, is_link_fn=os.path.islink, key_fn=None, include_nested_git=False):
     """List untracked non-ignored repo-relative paths without traversing Windows NTFS junctions or symlinks."""
     if os.name != "nt":
         res = run_git(wt, ["ls-files", "--others", "--exclude-standard", "-z"])
@@ -97,6 +101,8 @@ def list_untracked_files(wt, tracked_set=None, is_link_fn=os.path.islink, key_fn
                         cand_files.append(rel)
                 elif entry.is_dir(follow_symlinks=False):
                     if os.path.lexists(os.path.join(entry.path, ".git")):
+                        if include_nested_git and kf(rel) not in tracked_keys:
+                            cand_files.append(rel + "/")
                         continue
                     cand_dirs.append((rel, entry.path))
                 elif entry.is_file(follow_symlinks=False):

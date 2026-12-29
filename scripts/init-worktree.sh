@@ -6,11 +6,14 @@
 # - Handles Day 0 UNBORN empty repos via atomic CAS empty-tree commit (never `git commit --allow-empty`)
 # - Creates linked Git worktree & records WORKTREE_DIR, WORKTREE_GITDIR, MASTER_BASE_SHA, WORKTREE_BASE_SHA, LEDGER_DIR, ALLOWED_FILES_FILE
 set -euo pipefail
-unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+export PYTHONUTF8=1
+[ -d /usr/bin ] && case ":$PATH:" in *:/usr/bin:*) ;; *) PATH="$PATH:/usr/bin" ;; esac
 safe_stderr() { (printf '%s\n' "$*" >&2) || true; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SNAPSHOT_PY="$SCRIPT_DIR/lib/snapshot.py"
+PYTHON_BIN="${TRIAD_PYTHON:-}"; if [ -z "$PYTHON_BIN" ]; then for _p in python3 python; do "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info>=(3,9) else 1)' >/dev/null 2>&1 && { PYTHON_BIN="$_p"; break; }; done; PYTHON_BIN="${PYTHON_BIN:-python3}"; fi
 
 INIT_DONE=0
 TMP_META=""
@@ -18,7 +21,7 @@ TMP_ROLLBACK=""
 cleanup_on_exit() {
   local rc=$?
   if [ "$INIT_DONE" -eq 0 ] && [ -n "$TMP_ROLLBACK" ] && [ -f "$TMP_ROLLBACK" ]; then
-    python3 -B - "$TMP_ROLLBACK" <<'PY' || true
+    "$PYTHON_BIN" -B - "$TMP_ROLLBACK" <<'PY' || true
 import errno, os, sys
 try:
     data = open(sys.argv[1], "rb").read()
@@ -56,7 +59,7 @@ usage() {
 }
 
 [ $# -ge 2 ] && [ $# -le 6 ] || usage
-REPO_DIR="$(python3 -B "$SNAPSHOT_PY" realpath "$1")"
+REPO_DIR="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath "$1")"
 TASK_SLUG="$2"
 RAW_WORKTREE_ARG="${3:-}"
 START_REF="${4:-HEAD}"
@@ -65,12 +68,12 @@ BRANCH_NAME="${6:-}"
 
 _REPO_TOP="$(git -C "$REPO_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
 [ -d "$REPO_DIR" ] && [ "$(git -C "$REPO_DIR" rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ] \
-  && [ -n "$_REPO_TOP" ] && [ "$(python3 -B "$SNAPSHOT_PY" realpath "$_REPO_TOP")" = "$REPO_DIR" ] \
+  && [ -n "$_REPO_TOP" ] && [ "$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath "$_REPO_TOP")" = "$REPO_DIR" ] \
   || { safe_stderr "ERROR: repo_dir must be a git worktree root: $REPO_DIR"; exit 2; }
 [[ "$TASK_SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$TASK_SLUG" != *".."* ]] \
   || { safe_stderr "ERROR: task_slug must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ without '..': $TASK_SLUG"; exit 2; }
 
-REPO_COMMON_DIR="$(python3 -B "$SNAPSHOT_PY" realpath "$(git -C "$REPO_DIR" rev-parse --path-format=absolute --git-common-dir)")"
+REPO_COMMON_DIR="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath "$(git -C "$REPO_DIR" rev-parse --path-format=absolute --git-common-dir)")"
 
 # Phase 1: Pure read-only Git ref/branch & path validation BEFORE creating any directory or mutating Git
 IS_UNBORN=0
@@ -117,14 +120,15 @@ fi
 
 TMP_META="$(mktemp)"
 TMP_ROLLBACK="$(mktemp)"
-python3 -B - "$REPO_DIR" "$REPO_COMMON_DIR" "$TASK_SLUG" "$RAW_WORKTREE_ARG" "${TRIAD_WORKSPACE_ROOT:-}" "${AGENT_LEDGER_DIR:-}" > "$TMP_META" <<'PY'
-import hashlib
-import os
-import stat
-import subprocess
-import sys
+"$PYTHON_BIN" -B - "$SCRIPT_DIR/lib" "$REPO_DIR" "$REPO_COMMON_DIR" "$TASK_SLUG" "$RAW_WORKTREE_ARG" "${TRIAD_WORKSPACE_ROOT:-}" "${AGENT_LEDGER_DIR:-}" > "$TMP_META" <<'PY'
+import hashlib, importlib.util, os, stat, subprocess, sys
 
-repo_real, repo_common_dir, task_slug, raw_wt, env_ws, env_ledger = sys.argv[1:7]
+lib_dir, repo_real, repo_common_dir, task_slug, raw_wt, env_ws, env_ledger = sys.argv[1:8]
+_c_spec = importlib.util.spec_from_file_location("_triad_compat", os.path.join(lib_dir, "triad_compat.py"))
+_compat = importlib.util.module_from_spec(_c_spec); _c_spec.loader.exec_module(_compat)
+IS_WIN, is_fs_root, is_link_or_reparse, resolve_home_dir, strip_trailing_sep = (
+    _compat.IS_WIN, _compat.is_fs_root, _compat.is_link_or_reparse, _compat.resolve_home_dir, _compat.strip_trailing_sep,
+)
 
 
 def err(msg):
@@ -160,8 +164,8 @@ def inside(p, root):
                 break
             cur = par
     nr, np = os.path.normcase(root), os.path.normcase(p)
-    if nr == os.sep:
-        return np.startswith(os.sep)
+    if is_fs_root(nr):
+        return np == nr or np.startswith(nr)
     return np == nr or np.startswith(nr + os.sep)
 
 
@@ -172,7 +176,7 @@ def strictly_inside(p, root):
 def reanchor_to_ws(p, ws_real):
     """Rewrite a validated path inside ws_real onto ws_real's exact prefix (handles APFS case variants)."""
     parts = []
-    cur = p.rstrip(os.sep) or os.sep
+    cur = strip_trailing_sep(p)
     while True:
         if same_existing(cur, ws_real):
             return os.path.join(ws_real, *reversed(parts)) if parts else ws_real
@@ -186,7 +190,7 @@ def reanchor_to_ws(p, ws_real):
 def probe_without_lexical_collapse(raw):
     """Preserve '<symlink>/..' semantics instead of collapsing via normpath before realpath."""
     joined = raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
-    return joined.rstrip(os.sep) or os.sep
+    return strip_trailing_sep(joined)
 
 
 def nearest_existing_ancestor(path):
@@ -202,7 +206,7 @@ def nearest_existing_ancestor(path):
 
 def check_writable_parent(path, label):
     anc = nearest_existing_ancestor(path)
-    if os.path.islink(anc) and not os.path.isdir(anc):
+    if is_link_or_reparse(anc) and not os.path.isdir(anc):
         err(f"{label} parent path traverses broken/non-directory symlink: {anc}")
     if not os.path.isdir(anc):
         err(f"{label} parent path is not a directory: {anc}")
@@ -256,6 +260,8 @@ def check_outside_any_git_repo(path, label):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if res.returncode == 0:
         flags = [line.strip().lower() for line in res.stdout.splitlines()]
@@ -271,19 +277,17 @@ def check_outside_any_git_repo(path, label):
 
 repo_parent = os.path.dirname(repo_real)
 repo_base = os.path.basename(repo_real)
-if repo_real == os.sep or repo_parent == os.sep or not repo_base or repo_base in (".", ".."):
-    err(f"repo_dir ({repo_real}) directly under '/' has no safe workspace parent directory")
+if is_fs_root(repo_real) or is_fs_root(repo_parent) or not repo_base or repo_base in (".", ".."):
+    err(f"repo_dir ({repo_real}) directly under filesystem root has no safe workspace parent directory")
 
-# Derive canonical repo identity from git-common-dir so sibling repos with same basename or hyphen ambiguities never collide,
-# while main & linked worktrees of the SAME repository share the same exclusive ledger namespace.
 common_base = os.path.basename(repo_common_dir)
 canonical_repo_base = os.path.basename(os.path.dirname(repo_common_dir)) if common_base == ".git" else common_base
 if not canonical_repo_base or canonical_repo_base in (".", "..") or os.sep in canonical_repo_base:
     canonical_repo_base = repo_base
 repo_id = hashlib.sha256(os.path.normcase(repo_common_dir).encode("utf-8", "surrogateescape")).hexdigest()[:8]
 
-home_env = os.environ.get("HOME", "")
-home_real = os.path.realpath(home_env) if home_env and os.path.exists(home_env) else ""
+home_env = resolve_home_dir()
+home_real = os.path.realpath(home_env) if home_env and home_env != "~" and os.path.exists(home_env) else ""
 
 if env_ws:
     if not env_ws.strip():
@@ -291,8 +295,8 @@ if env_ws:
     if not os.path.isdir(env_ws):
         err(f"TRIAD_WORKSPACE_ROOT must be an existing directory: {env_ws}")
     ws_real = os.path.realpath(env_ws)
-    if ws_real == os.sep:
-        err("TRIAD_WORKSPACE_ROOT must not be '/'")
+    if is_fs_root(ws_real):
+        err("TRIAD_WORKSPACE_ROOT must not be a filesystem root")
     if not strictly_inside(repo_real, ws_real):
         err(f"TRIAD_WORKSPACE_ROOT ({ws_real}) must be a strict ancestor directory of repo_dir ({repo_real})")
     if home_real and strictly_inside(home_real, ws_real):
@@ -311,13 +315,13 @@ else:
     ws_real = repo_parent
 
 ws_st = os.lstat(ws_real)
-is_sticky = is_sticky_shared(ws_st.st_mode)
+is_sticky = (not IS_WIN) and is_sticky_shared(ws_st.st_mode)
 if env_ws and is_sticky and not same_existing(ws_real, repo_parent):
     err(
         f"TRIAD_WORKSPACE_ROOT ({ws_real}) must not broaden to a sticky shared directory "
         f"beyond repo parent ({repo_parent})"
     )
-my_uid = os.getuid()
+my_uid = None if IS_WIN else os.getuid()
 
 if env_ledger:
     if not env_ledger.strip():
@@ -327,7 +331,7 @@ else:
     default_lroot_name = f".agent-ledgers-{my_uid}" if is_sticky else ".agent-ledgers"
     lroot_probe = os.path.join(ws_real, default_lroot_name)
 
-if os.path.islink(lroot_probe):
+if is_link_or_reparse(lroot_probe):
     err(f"LEDGER_ROOT must not be a symlink: {lroot_probe}")
 
 lroot_raw_real = os.path.realpath(lroot_probe)
@@ -343,11 +347,11 @@ if inside(repo_real, lroot_real) or inside(lroot_real, repo_real):
 
 if os.path.lexists(lroot_real):
     lst = os.lstat(lroot_real)
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+    if is_link_or_reparse(lroot_real) or stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
         err(f"LEDGER_ROOT exists and is not a real directory: {lroot_real}")
-    if lst.st_uid != my_uid:
+    if not IS_WIN and lst.st_uid != my_uid:
         err(f"LEDGER_ROOT owner uid {lst.st_uid} != current uid {my_uid}: {lroot_real}")
-    if is_sticky and (lst.st_mode & 0o077):
+    if not IS_WIN and is_sticky and (lst.st_mode & 0o077):
         err(f"LEDGER_ROOT under sticky directory must have private 0700 permissions (got {oct(stat.S_IMODE(lst.st_mode))}): {lroot_real}")
     if not os.access(lroot_real, os.W_OK | os.X_OK):
         err(f"LEDGER_ROOT directory is not writable: {lroot_real}")
@@ -412,37 +416,25 @@ PY
 } < "$TMP_META"
 
 # Validate WORKTREE_DIR, LEDGER_ROOT, LEDGER_DIR, and ALLOWED_FILES_FILE reside outside ALL registered repo worktrees & git dirs
-python3 -B "$SNAPSHOT_PY" assert-outside "$REPO_DIR" "$WORKTREE_DIR_ARG" "$LEDGER_ROOT" "$LEDGER_DIR" "$ALLOWED_FILES_FILE"
+"$PYTHON_BIN" -B "$SNAPSHOT_PY" assert-outside "$REPO_DIR" "$WORKTREE_DIR_ARG" "$LEDGER_ROOT" "$LEDGER_DIR" "$ALLOWED_FILES_FILE"
 
-# Phase 2: Atomically verify/create trusted LEDGER_ROOT & exclusive LEDGER_DIR via dir_fd,
-# then re-check kernel inode overlap against WORKTREE_DIR (closes APFS case-insensitivity & sticky-dir TOCTOU)
-python3 -B - "$_WS_REAL" "$LEDGER_ROOT" "$_LEDGER_NAME" "$WORKTREE_DIR_ARG" "$_IS_STICKY_SHARED" "$TMP_ROLLBACK" <<'PY'
-import os
-import stat
-import sys
+# Phase 2: Atomically verify/create trusted LEDGER_ROOT & exclusive LEDGER_DIR via dir_fd (POSIX) or compat helper (Windows)
+"$PYTHON_BIN" -B - "$SCRIPT_DIR/lib" "$_WS_REAL" "$LEDGER_ROOT" "$_LEDGER_NAME" "$WORKTREE_DIR_ARG" "$_IS_STICKY_SHARED" "$TMP_ROLLBACK" <<'PY'
+import importlib.util, os, stat, sys
 
-ws_real, lroot_real, ledger_name, wt_real, sticky_flag, rb_path = sys.argv[1:7]
-is_sticky = sticky_flag == "1"
-my_uid = os.getuid()
+lib_dir, ws_real, lroot_real, ledger_name, wt_real, sticky_flag, rb_path = sys.argv[1:8]
+_c_spec = importlib.util.spec_from_file_location("_triad_compat", os.path.join(lib_dir, "triad_compat.py"))
+_compat = importlib.util.module_from_spec(_c_spec); _c_spec.loader.exec_module(_compat)
+IS_WIN = _compat.IS_WIN
+is_sticky = (not IS_WIN) and (sticky_flag == "1")
+my_uid = None if IS_WIN else os.getuid()
 
 
 def append_rb(entry):
     try:
-        with open(rb_path, "ab") as fh:
-            fh.write(entry.encode("utf-8", "surrogateescape") + b"\x00")
-            fh.flush()
-    except OSError as exc:
-        # Clean the just-created target immediately if rollback recording fails
-        kind, _, path = entry.partition(":")
-        try:
-            if kind == "F":
-                os.unlink(path)
-            elif kind == "D":
-                os.rmdir(path)
-        except OSError:
-            pass
-        sys.stderr.write(f"ERROR: failed to append rollback log ({rb_path}): {exc}\n")
-        sys.exit(2)
+        _compat.append_rollback_entry(rb_path, entry)
+    except RuntimeError as exc:
+        err(str(exc))
 
 
 def err(msg):
@@ -454,6 +446,10 @@ rel_lroot = os.path.relpath(lroot_real, ws_real)
 if rel_lroot in (".", "..") or rel_lroot.startswith(".." + os.sep):
     err(f"LEDGER_ROOT ({lroot_real}) must be strictly inside workspace root ({ws_real})")
 parts = rel_lroot.split(os.sep)
+
+if IS_WIN:
+    _compat.init_ledger_dirs_win(ws_real, lroot_real, ledger_name, wt_real, parts, append_rb, err)
+    sys.exit(0)
 
 cur_fd = None
 ledger_fd = None
@@ -601,8 +597,8 @@ else
   git -C "$REPO_DIR" worktree add --detach "$WORKTREE_DIR_ARG" "$WORKTREE_BASE_SHA" >&2
 fi
 
-WORKTREE_DIR="$(python3 -B "$SNAPSHOT_PY" realpath "$WORKTREE_DIR_ARG")"
-WORKTREE_GITDIR="$(python3 -B "$SNAPSHOT_PY" realpath "$(git -C "$WORKTREE_DIR" rev-parse --path-format=absolute --git-dir)")"
+WORKTREE_DIR="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath "$WORKTREE_DIR_ARG")"
+WORKTREE_GITDIR="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath "$(git -C "$WORKTREE_DIR" rev-parse --path-format=absolute --git-dir)")"
 
 INIT_DONE=1
 printf 'WORKTREE_DIR=%s\nWORKTREE_GITDIR=%s\nMASTER_BASE_SHA=%s\nWORKTREE_BASE_SHA=%s\nLEDGER_DIR=%s\nALLOWED_FILES_FILE=%s\n' \

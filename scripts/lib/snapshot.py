@@ -38,6 +38,10 @@ def _rg(wt, args, env=None, inp=None):
 
 def snapshot_tree(wt):
     clean = _clean_env()
+    if os.name == "nt":
+        juncs = _load_compat().find_active_junctions(wt, env=clean)
+        if juncs:
+            raise RuntimeError(f"refusing to snapshot worktree containing NTFS junction(s): {', '.join(juncs)}")
     fd, tmp_idx = tempfile.mkstemp(prefix="triad-idx-")
     os.close(fd)
     try:
@@ -120,18 +124,21 @@ def _snap_repo(wt):
     return f"head={head_sha}\nref={head_ref}\ntree={tree}\n--index--\n{idx_ls}\n--flags--\n{idx_v}\n--status--\n{wt_st}\n"
 
 
-def _load_anti_anchor():
+def _load_sibling(name):
     if __package__:
-        from . import anti_anchor as mod
-        return mod
-    aa_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "anti_anchor.py")
-    spec = importlib.util.spec_from_file_location("_triad_snapshot_anti_anchor", aa_path)
+        return __import__(f"{__package__}.{name}", fromlist=[name])
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"_triad_snapshot_{name}", p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-_AA = _load_anti_anchor()
+def _load_compat():
+    return _load_sibling("triad_compat")
+
+
+_AA = _load_sibling("anti_anchor")
 LOCAL_AI_NAV_DOCS = _AA.FROZEN_LOCAL_AI_NAV_DOCS
 
 
@@ -230,7 +237,7 @@ def _verify_tree_ref(wt, ref, label, env):
 
 
 def export_patch_atomic(wt, from_ref, to_ref, dst):
-    if not dst or dst.endswith("/") or os.path.isdir(dst):
+    if not dst or dst.endswith("/") or (os.name == "nt" and dst.endswith("\\")) or os.path.isdir(dst):
         raise RuntimeError(f"patch destination must be a regular file path: {dst}")
     clean = _clean_env()
     from_tree = _verify_tree_ref(wt, from_ref, "from_ref", clean)
@@ -313,6 +320,8 @@ def assert_outside_repo(wt, targets):
                 break
             cur = par
         nr, np = os.path.normcase(os.path.realpath(root)), os.path.normcase(os.path.realpath(p))
+        if nr.endswith(os.sep):
+            return np == nr or np.startswith(nr)
         return np == nr or np.startswith(nr + os.sep)
 
     for t in targets:
@@ -327,7 +336,9 @@ def assert_outside_repo(wt, targets):
 
 def main():
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="surrogateescape")
+        sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape", newline="\n")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace", newline="\n")
     if len(sys.argv) < 2:
         sys.stderr.write("Usage: snapshot.py <tree|ro-fp|extract-root-tree|export-patch|realpath|assert-outside> ...\n")
         sys.exit(2)

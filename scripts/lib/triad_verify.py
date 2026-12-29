@@ -15,12 +15,12 @@ from .triad_receipts import (
 )
 from .triad_state import (
     BUILD_AND_REVIEW_EPHEMERAL_KEYS, HARD_HYGIENE_TEST_SMELLS, HARD_HYGIENE_WEEDS,
-    HYGIENE_PY, LIFECYCLE_SH, REVIEW_EPHEMERAL_KEYS, SNAPSHOT_PY, active_e2e_policy, allocate_post_build_paths,
-    check_frozen_ro_live, check_pre_freeze_tree_drift, check_round_breaker, clean_git_env, cycle_prefix,
-    emit_kv_or_json, enforce_frozen_ro, fail, ledger_lock, load_state, mutate_state, next_fresh_path,
-    next_local_closing_round, norm_rc, parse_kv_lines, read_state_unlocked, resolve_e2e_policy, resolve_ledger,
-    revoke_ro_if_drifted_unlocked, run_capture, run_git, same_regular_files, validate_batch, verify_pre_freeze_tree,
-    write_state_unlocked,
+    HYGIENE_PY, LIFECYCLE_SH, MAX_LOCAL_AUTO_ROUNDS, REVIEW_EPHEMERAL_KEYS, SNAPSHOT_PY, active_e2e_policy,
+    advance_local_closing, allocate_post_build_paths, check_frozen_ro_live, check_pre_freeze_tree_drift,
+    check_round_breaker, clean_git_env, cycle_prefix, emit_kv_or_json, enforce_frozen_ro, fail, ledger_lock,
+    load_state, mutate_state, next_fresh_path, norm_rc, parse_kv_lines, read_state_unlocked, require_bash,
+    resolve_e2e_policy, resolve_executable, resolve_ledger, revoke_ro_if_drifted_unlocked, run_capture, run_git,
+    same_regular_files, validate_batch, verify_pre_freeze_tree, write_state_unlocked,
 )
 
 
@@ -53,7 +53,7 @@ def cmd_pre_build(args):
     report_path = next_fresh_path(ledger_dir, f"clean-pre{b_pfx}-r{rnd}", ".md")
 
     res = run_capture(
-        ["bash", LIFECYCLE_SH, "pre-build", st["worktree_dir"], st["worktree_base_sha"], st["allowed_files_file"], report_path],
+        [require_bash(), LIFECYCLE_SH, "pre-build", st["worktree_dir"], st["worktree_base_sha"], st["allowed_files_file"], report_path],
         env=clean_git_env(),
     )
     if res.returncode != 0:
@@ -74,7 +74,7 @@ def cmd_pre_build(args):
     def _upd(s):
         s["round"] = rnd
         s["batch"] = batch
-        s["local_closing_round"] = next_local_closing_round(rnd, s.get("local_closing_round", 0), args.local_closing)
+        advance_local_closing(s, rnd, args.local_closing, args.allow_after_breaker)
         s["pre_build_gen"] = s.get("pre_build_gen", 0) + 1
         s["tree_pre_build"] = tree_pre
         s["last_reviewed_tree"] = s.get("reviewed_tree") or s.get("last_reviewed_tree") or ""
@@ -87,6 +87,7 @@ def cmd_pre_build(args):
             if is_reset:
                 s["gpt_base_tree"] = ""
             s["last_prepared_round"] = 0
+            s["local_closing_limit"] = MAX_LOCAL_AUTO_ROUNDS
 
     mutate_state(ledger_dir, _upd)
     emit_kv_or_json({"ROUND": rnd, "BATCH": batch, "TREE_PRE_BUILD": tree_pre, "PRE_BUILD_REPORT": report_path}, args.json)
@@ -96,13 +97,15 @@ def _run_verify_cmd(cmd_tokens, worktree_dir, log_path, timeout):
     t0 = time.monotonic()
     timed_out = False
     try:
+        env = clean_git_env()
+        run_cmd = [resolve_executable(cmd_tokens[0], env, cwd=worktree_dir), *cmd_tokens[1:]]
         with open(log_path, "wb") as lf:
-            proc = subprocess.run(cmd_tokens, cwd=worktree_dir, env=clean_git_env(), stdout=lf, stderr=subprocess.STDOUT, timeout=timeout)
+            proc = subprocess.run(run_cmd, cwd=worktree_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout)
             rc = norm_rc(proc.returncode)
     except subprocess.TimeoutExpired:
         timed_out, rc = True, 124
-    except FileNotFoundError as exc:
-        fail(f"verification command not found: {exc}")
+    except OSError as exc:
+        fail(f"verification command failed to launch: {exc}")
     dur = round(time.monotonic() - t0, 2)
     try:
         with open(log_path, "r", encoding="utf-8", errors="ignore") as lfh:
@@ -406,7 +409,7 @@ def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, 
     report_path, vfp_path = allocate_post_build_paths(ledger_dir, b_pfx, rnd)
     published = False
     try:
-        res = run_capture(["bash", LIFECYCLE_SH, "post-build", st["worktree_dir"], st["worktree_base_sha"], st["allowed_files_file"], report_path, tree_pre, vfp_path], env=clean_git_env())
+        res = run_capture([require_bash(), LIFECYCLE_SH, "post-build", st["worktree_dir"], st["worktree_base_sha"], st["allowed_files_file"], report_path, tree_pre, vfp_path], env=clean_git_env())
         if res.returncode != 0:
             _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before)
             sys.exit(norm_rc(res.returncode))
@@ -485,7 +488,8 @@ def cmd_snapshot_pre_fix(args):
 
     def _upd(s):
         advancing = next_rnd > s["round"]
-        s.update({"pre_fix_tree": pre_fix, "pre_fix_consumed_tree": "", "round": next_rnd, "local_closing_round": next_local_closing_round(next_rnd, s.get("local_closing_round", 0), args.local_closing)})
+        s.update({"pre_fix_tree": pre_fix, "pre_fix_consumed_tree": "", "round": next_rnd})
+        advance_local_closing(s, next_rnd, args.local_closing, args.allow_after_breaker)
         if advancing:
             s["last_reviewed_tree"] = s.get("reviewed_tree") or s.get("last_reviewed_tree") or pre_fix
             s["pre_build_gen"] = s.get("pre_build_gen", 0) + 1

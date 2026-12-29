@@ -7,8 +7,9 @@
 # --ignore-submodules=none 强制暴露脏子模块；open('x') 独占创建报告、exec python3 直收信号、清理后强制二次复扫。
 
 set -euo pipefail
-unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-export GIT_LITERAL_PATHSPECS=1
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+export GIT_LITERAL_PATHSPECS=1 PYTHONUTF8=1
+[ -d /usr/bin ] && case ":$PATH:" in *:/usr/bin:*) ;; *) PATH="$PATH:/usr/bin" ;; esac
 
 ALLOW_MAIN_WORKTREE=0
 ALLOW_DIVERGED_BASE=0
@@ -42,8 +43,11 @@ if [ "$#" -ne 4 ]; then
   exit 2
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN="${TRIAD_PYTHON:-}"; if [ -z "$PYTHON_BIN" ]; then for _p in python3 python; do "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info>=(3,9) else 1)' >/dev/null 2>&1 && { PYTHON_BIN="$_p"; break; }; done; PYTHON_BIN="${PYTHON_BIN:-python3}"; fi
+
 realpath_py() {
-  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  "$PYTHON_BIN" -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
 }
 
 WORKTREE_INPUT="$1"
@@ -103,9 +107,11 @@ if [ ! -f "$ALLOWED_FILES_FILE" ]; then
 fi
 
 # 逐级 samefile 校验（免疫 macOS APFS 大小写不敏感路径别名）：要求白名单与报告均位于本仓全部 worktree/gitdir/common-dir 外，且报告路径尚不存在
-python3 - "$TOPLEVEL_REAL" "$GIT_DIR_REAL" "$GIT_COMMON_REAL" "$ALLOWED_FILES_FILE" "$REPORT_FILE" "$ALLOWED_RAW" "$REPORT_RAW" <<'PY'
-import os, subprocess, sys
-wt, git_dir, git_common, allow, rep, allow_raw, rep_raw = sys.argv[1:8]
+"$PYTHON_BIN" -B - "$SCRIPT_DIR/lib" "$TOPLEVEL_REAL" "$GIT_DIR_REAL" "$GIT_COMMON_REAL" "$ALLOWED_FILES_FILE" "$REPORT_FILE" "$ALLOWED_RAW" "$REPORT_RAW" <<'PY'
+import importlib.util, os, subprocess, sys
+lib_dir, wt, git_dir, git_common, allow, rep, allow_raw, rep_raw = sys.argv[1:9]
+_cs = importlib.util.spec_from_file_location("_tc", os.path.join(lib_dir, "triad_compat.py"))
+_tc = importlib.util.module_from_spec(_cs); _cs.loader.exec_module(_tc)
 
 def is_inside_or_same(path_str, root_dir):
     cur = os.path.abspath(path_str)
@@ -120,26 +126,18 @@ def is_inside_or_same(path_str, root_dir):
         if parent == cur:
             break
         cur = parent
-    nr = os.path.normcase(os.path.realpath(root_dir))
-    np = os.path.normcase(os.path.realpath(path_str))
-    return np == nr or np.startswith(nr + os.sep)
+    nr, np = os.path.normcase(os.path.realpath(root_dir)), os.path.normcase(os.path.realpath(path_str))
+    return (np == nr or np.startswith(nr)) if nr.endswith(os.sep) else (np == nr or np.startswith(nr + os.sep))
 
-if rep_raw.endswith("/"):
-    sys.stderr.write(f"ERROR: report_file must be a regular file path without trailing '/': {rep_raw}\n")
+if _tc.has_trailing_sep(rep_raw):
+    sys.stderr.write(f"ERROR: report_file must be a regular file path without trailing separator: {rep_raw}\n")
     sys.exit(2)
 
 for cand_p in (rep_raw, rep):
-    parts = cand_p.split("/")
-    cur_raw = "/" if cand_p.startswith("/") else ""
-    for seg in parts[:-1]:
-        if not seg or seg == ".":
-            continue
-        cur_raw = os.path.join(cur_raw, seg) if cur_raw else seg
-        if seg == "..":
-            continue
-        if os.path.lexists(cur_raw) and not os.path.isdir(cur_raw):
-            sys.stderr.write(f"ERROR: report_file parent path component is not a directory: {cur_raw}\n")
-            sys.exit(2)
+    bad = _tc.check_parent_components_are_dirs(cand_p)
+    if bad:
+        sys.stderr.write(f"ERROR: report_file parent path component is not a directory: {bad}\n")
+        sys.exit(2)
     cur = os.path.dirname(os.path.abspath(cand_p))
     while cur:
         if os.path.lexists(cur):
@@ -193,56 +191,21 @@ PY
 mkdir -p "$(dirname -- "$REPORT_FILE")"
 
 # exec python3 替换 Bash 进程，确保外层发往脚本 PID 的 SIGTERM/SIGINT 直达 Python 信号处理器并终止整个子进程组后立即落盘中断
-exec python3 - "$WORKTREE_REAL" "$BASE_COMMIT" "$ALLOWED_FILES_FILE" "$REPORT_FILE" <<'PY'
-import os
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
-import time
-import unicodedata
+exec "$PYTHON_BIN" -B - "$SCRIPT_DIR/lib" "$WORKTREE_REAL" "$BASE_COMMIT" "$ALLOWED_FILES_FILE" "$REPORT_FILE" <<'PY'
+import importlib.util, os, shutil, signal, subprocess, sys, tempfile, unicodedata
 
-wt, base_sha, allow_path, report_path = sys.argv[1:5]
+lib_dir, wt, base_sha, allow_path, report_path = sys.argv[1:6]
+_cs = importlib.util.spec_from_file_location("_tc", os.path.join(lib_dir, "triad_compat.py"))
+_tc = importlib.util.module_from_spec(_cs); _cs.loader.exec_module(_tc)
+_hs = importlib.util.spec_from_file_location("_hg", os.path.join(lib_dir, "hygiene_git.py"))
+_hg = importlib.util.module_from_spec(_hs); _hs.loader.exec_module(_hg)
 drop_git = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
 base_env = {k: v for k, v in os.environ.items() if k not in drop_git}
 base_env["GIT_LITERAL_PATHSPECS"] = "1"
 
 proc_state = {"proc": None, "spawning": False, "pending_sig": None, "rep_fh": None}
-
-def kill_active_pg(proc, grace=3.0):
-    pgid = proc.pid
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        proc.poll()
-        return
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        proc.poll()
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            if proc.poll() is not None:
-                return
-        time.sleep(0.05)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        proc.wait(timeout=2)
-    except Exception:
-        pass
-    kill_dl = time.monotonic() + 0.5
-    while time.monotonic() < kill_dl:
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
-            break
-        time.sleep(0.05)
+kill_active_pg = _tc.kill_process_group_or_proc
+is_link = _tc.is_link_or_reparse
 
 def handle_term(signum, _frame):
     if proc_state["spawning"]:
@@ -264,6 +227,7 @@ def handle_term(signum, _frame):
 
 def run_git(args, cwd=wt, check=True, env=None, input_bytes=None):
     proc_state["spawning"] = True
+    popen_kw = {"start_new_session": True} if hasattr(os, "killpg") else {}
     p = subprocess.Popen(
         ["git", "-c", "core.hooksPath=/dev/null"] + args,
         cwd=cwd,
@@ -271,7 +235,7 @@ def run_git(args, cwd=wt, check=True, env=None, input_bytes=None):
         stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
+        **popen_kw,
     )
     proc_state["proc"] = p
     proc_state["spawning"] = False
@@ -293,15 +257,18 @@ def load_allowlist(path):
     glob_chars = (b"*", b"?", b"[", b"]")
     with open(path, "rb") as fh:
         for lineno, raw in enumerate(fh.read().splitlines(), 1):
+            if lineno == 1 and raw.startswith(b"\xef\xbb\xbf"):
+                raw = raw[3:]
             if raw.endswith(b"\r"):
                 raw = raw[:-1]
             # 与 SKILL.md 规格一致：严禁空行、绝对路径、~、尾斜杠、通配符、NUL 及空/./.. 路径段
             if not raw or not raw.strip():
                 sys.stderr.write(f"ERROR: blank line not allowed in allowed_files_file at {path}:{lineno}\n")
                 sys.exit(2)
-            if raw.startswith(b"/") or raw.startswith(b"~") or raw.endswith(b"/") or b"\x00" in raw:
+            bad_win = _tc.IS_WIN and (b"\\" in raw or (len(raw) >= 2 and raw[0:1].isalpha() and raw[1:2] == b":"))
+            if raw.startswith(b"/") or raw.startswith(b"~") or raw.endswith(b"/") or b"\x00" in raw or bad_win:
                 sys.stderr.write(
-                    f"ERROR: invalid repo-relative path at {path}:{lineno}: {os.fsdecode(raw)!r} (must be canonical repo-relative file path without leading /, ~, or trailing /)\n"
+                    f"ERROR: invalid repo-relative path at {path}:{lineno}: {os.fsdecode(raw)!r} (must be canonical POSIX repo-relative file path without leading /, ~, or trailing /)\n"
                 )
                 sys.exit(2)
             if any(ch in raw for ch in glob_chars):
@@ -365,7 +332,13 @@ def diff_with_cleared_tmp_index(repo_dir, diff_args):
                 pass
 
 def submodule_is_dirty(sub_dir):
-    if run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=sub_dir).stdout:
+    if _tc.IS_WIN:
+        if _tc.find_active_junctions(sub_dir, env=base_env):
+            return True
+        sub_kf = None if detect_case_insensitive_fs(sub_dir) else (lambda p: p.replace("\\", "/"))
+        if _hg.list_untracked_files(sub_dir, is_link_fn=is_link, key_fn=sub_kf, include_nested_git=True):
+            return True
+    elif run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=sub_dir).stdout:
         return True
     head_ok = run_git(["rev-parse", "--verify", "HEAD"], cwd=sub_dir, check=False).returncode == 0
     if head_ok:
@@ -378,10 +351,16 @@ def submodule_is_dirty(sub_dir):
             return True
     return False
 
-def collect_changes():
-    # 未跟踪文件
+def collect_untracked(ignore_case_flag=None):
+    if _tc.IS_WIN:
+        ci = detect_case_insensitive_fs() if ignore_case_flag is None else ignore_case_flag
+        kf = None if ci else (lambda p: p.replace("\\", "/"))
+        return [os.fsencode(p) for p in _hg.list_untracked_files(wt, is_link_fn=is_link, key_fn=kf, include_nested_git=True)]
     untracked_raw = run_git(["ls-files", "--others", "--exclude-standard", "-z"]).stdout
-    untracked = [p for p in untracked_raw.split(b"\x00") if p]
+    return [p for p in untracked_raw.split(b"\x00") if p]
+
+def collect_changes():
+    untracked = collect_untracked()
 
     # 使用清除 assume-unchanged 与 skip-worktree（分两次调用防 Git 2.52 update_one 早退）的临时索引扫描工作树差异，
     # 防止带隐藏标志的越权文件仅改磁盘内容被漏报；同时保留对真实索引的 --cached 扫描。
@@ -460,14 +439,14 @@ def has_symlink_ancestor(path_bytes):
         cur = os.path.dirname(cur)
     for anc in reversed(parts):
         full_anc = os.path.join(wt_b, anc)
-        if os.path.islink(full_anc):
+        if is_link(full_anc):
             return os.fsdecode(anc)
     return None
 
 def is_nested_git_dir(path_bytes):
     stripped = path_bytes.rstrip(b"/")
     full = os.path.join(os.fsencode(wt), stripped)
-    return os.path.isdir(full) and not os.path.islink(full) and os.path.exists(os.path.join(full, b".git"))
+    return os.path.isdir(full) and not is_link(full) and os.path.exists(os.path.join(full, b".git"))
 
 def prune_empty_parents(path_bytes):
     if has_symlink_ancestor(path_bytes) is not None:
@@ -476,7 +455,7 @@ def prune_empty_parents(path_bytes):
     cur = os.path.dirname(path_bytes.rstrip(b"/"))
     while cur and cur != b".":
         full = os.path.join(wt_b, cur)
-        if os.path.islink(full):
+        if is_link(full):
             break
         try:
             os.rmdir(full)
@@ -514,10 +493,10 @@ def abort_precheck(reason):
     sys.stderr.write(f"ERROR: {reason}\n")
     sys.exit(2)
 
-def detect_case_insensitive_fs():
-    if run_git(["config", "--bool", "--get", "core.ignorecase"], check=False).stdout.strip() == b"true":
+def detect_case_insensitive_fs(repo_dir=wt):
+    if run_git(["config", "--bool", "--get", "core.ignorecase"], cwd=repo_dir, check=False).stdout.strip() == b"true":
         return True
-    g1, g2 = os.path.join(wt, ".git"), os.path.join(wt, ".GIT")
+    g1, g2 = os.path.join(repo_dir, ".git"), os.path.join(repo_dir, ".GIT")
     try:
         if os.path.lexists(g1) and os.path.lexists(g2) and os.path.samefile(g1, g2):
             return True
@@ -540,7 +519,8 @@ def build_allowlist_alias_index(allowed_set):
         if os.path.lexists(full_a):
             try:
                 st_a = os.lstat(full_a)
-                inode_map[(st_a.st_dev, st_a.st_ino)] = a
+                if st_a.st_ino:
+                    inode_map[(st_a.st_dev, st_a.st_ino)] = a
             except OSError:
                 pass
     return ignore_case_flag, fold_map, inode_map
@@ -551,7 +531,7 @@ def find_allowlist_alias(p_bytes, ignore_case_flag, fold_map, inode_map):
     if os.path.lexists(full_p):
         try:
             st_p = os.lstat(full_p)
-            cand = inode_map.get((st_p.st_dev, st_p.st_ino))
+            cand = inode_map.get((st_p.st_dev, st_p.st_ino)) if st_p.st_ino else None
             if cand is not None:
                 return cand
         except OSError:
@@ -571,6 +551,10 @@ def find_allowlist_alias(p_bytes, ignore_case_flag, fold_map, inode_map):
     return None
 
 try:
+    if _tc.IS_WIN:
+        active_juncs = _tc.find_active_junctions(wt, env=base_env)
+        if active_juncs:
+            abort_precheck(f"refusing to clean worktree containing Windows NTFS junction(s): {', '.join(active_juncs)}")
     untracked, tracked = collect_changes()
     tracked_set = set(tracked)
     ignore_case_flag, allowed_fold_map, allowed_inode_map = build_allowlist_alias_index(allowed)
@@ -595,6 +579,9 @@ try:
         sym_anc = has_symlink_ancestor(p)
         if sym_anc is not None:
             abort_precheck(f"refusing to clean untracked path '{os.fsdecode(p)}' under symlink ancestor '{sym_anc}'")
+        full_u = os.path.join(os.fsencode(wt), p.rstrip(b"/"))
+        if _tc.IS_WIN and _tc.is_dir_link(full_u):
+            abort_precheck(f"refusing to auto-delete untracked directory symlink/junction: {os.fsdecode(p)}")
         if p.endswith(b"/") or is_nested_git_dir(p):
             abort_precheck(f"refusing to auto-delete untracked directory/nested git repository: {os.fsdecode(p)}")
         if has_allowed_under(p, allowed, ignore_case_flag, allowed_fold_set) or has_allowed_ancestor(p, allowed, ignore_case_flag, allowed_fold_set):
@@ -620,6 +607,9 @@ try:
         i_mode = index_mode(p)
         full = os.path.join(wt, p_str)
 
+        if _tc.IS_WIN and _tc.is_dir_link(full):
+            abort_precheck(f"refusing to modify/restore tracked path '{p_str}' replaced by directory symlink/junction")
+
         if b_mode != b"160000" and (i_mode == b"160000" or is_nested_git_dir(p)):
             abort_precheck(f"refusing to auto-delete out-of-scope added/replaced submodule or nested git repo: {p_str}")
 
@@ -629,20 +619,20 @@ try:
             abort_precheck(f"D/F conflict: out-of-scope path '{p_str}' overlaps authorized subpaths under it")
 
         if b_mode is None:
-            if os.path.isdir(full) and not os.path.islink(full):
+            if os.path.isdir(full) and not is_link(full):
                 abort_precheck(f"D/F conflict: staged non-baseline file '{p_str}' is a directory on disk; resolve manually")
             out_remove.append((p, "REMOVED_STAGED_NEW_FILE"))
         elif b_mode == b"040000":
-            if os.path.isdir(full) and not os.path.islink(full):
+            if os.path.isdir(full) and not is_link(full):
                 abort_precheck(f"unexpected directory on disk for D/F entry '{p_str}'; resolve manually")
             out_remove.append((p, "REMOVED_DF_CONFLICT_FILE"))
         elif b_mode == b"160000":
-            if os.path.lexists(full) and (not os.path.isdir(full) or os.path.islink(full)):
+            if os.path.lexists(full) and (not os.path.isdir(full) or is_link(full)):
                 abort_precheck(f"type conflict: baseline gitlink '{p_str}' is blocked on disk by non-directory/symlink; resolve manually")
             out_gitlink.append(p)
         else:
             if is_gitignore_path(p, ignore_case_flag):
-                if os.path.isdir(full) and not os.path.islink(full) and os.listdir(full):
+                if os.path.isdir(full) and not is_link(full) and os.listdir(full):
                     abort_precheck(f"baseline '.gitignore' path '{p_str}' is blocked by non-empty directory on disk; resolve manually before cleanup")
                 file_anc = has_non_dir_ancestor(p)
                 if file_anc is not None:
@@ -692,7 +682,7 @@ def do_remove_entry(p, label):
         run_git(["update-index", "--no-assume-unchanged", "--", p_str])
         run_git(["update-index", "--no-skip-worktree", "--", p_str])
     run_git(["rm", "-f", "--sparse", "--ignore-unmatch", "--", p_str])
-    if os.path.lexists(full) and (not os.path.isdir(full) or os.path.islink(full)):
+    if os.path.lexists(full) and (not os.path.isdir(full) or is_link(full)):
         run_git(["clean", "-f", "--", p_str])
     prune_empty_parents(p)
     violation_count += 1
@@ -703,7 +693,7 @@ def do_restore_entry(p):
     p_str = os.fsdecode(p)
     full = os.path.join(wt, p_str)
     log_rep(f"- PLANNED RESTORED_TO_BASE ({base_sha}): {p_str}")
-    if os.path.isdir(full) and not os.path.islink(full):
+    if os.path.isdir(full) and not is_link(full):
         try:
             os.rmdir(full)
         except OSError:
@@ -738,7 +728,7 @@ try:
         else:
             rem_restore.append(p)
     if gitignore_tracked_touched and out_untracked:
-        still_untracked = {q for q in run_git(["ls-files", "--others", "--exclude-standard", "-z"]).stdout.split(b"\x00") if q}
+        still_untracked = set(collect_untracked(ignore_case_flag))
         out_untracked = [p for p in out_untracked if p in still_untracked]
     gitignore_untracked_touched = False
     rem_untracked = []
@@ -747,7 +737,7 @@ try:
             p_str = os.fsdecode(p)
             full = os.path.join(wt, p_str)
             log_rep(f"- PLANNED REMOVED_UNTRACKED_FILE: {p_str}")
-            if os.path.isdir(full) and not os.path.islink(full):
+            if os.path.isdir(full) and not is_link(full):
                 raise RuntimeError(f"unexpected directory at untracked file path: {p_str}")
             run_git(["clean", "-f", "--", p_str])
             prune_empty_parents(p)
@@ -758,14 +748,14 @@ try:
             rem_untracked.append(p)
     out_untracked = rem_untracked
     if gitignore_untracked_touched and out_untracked:
-        still_untracked = {q for q in run_git(["ls-files", "--others", "--exclude-standard", "-z"]).stdout.split(b"\x00") if q}
+        still_untracked = set(collect_untracked(ignore_case_flag))
         out_untracked = [p for p in out_untracked if p in still_untracked]
 
     for p in out_untracked:
         p_str = os.fsdecode(p)
         full = os.path.join(wt, p_str)
         log_rep(f"- PLANNED REMOVED_UNTRACKED_FILE: {p_str}")
-        if os.path.isdir(full) and not os.path.islink(full):
+        if os.path.isdir(full) and not is_link(full):
             raise RuntimeError(f"unexpected directory at untracked file path: {p_str}")
         run_git(["clean", "-f", "--", p_str])
         prune_empty_parents(p)

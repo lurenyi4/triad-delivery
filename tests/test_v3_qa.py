@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 
-from test_helpers import REAL_SKILL, SCRIPTS, TRIAD, assert_eq, assert_true, fill_slots, git_commit, run
+from test_helpers import CAN_SYMLINK, FALSE_CMD, REAL_SKILL, SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, fill_slots, git_commit, make_dir_link, rm_dir_link, run
 from test_v3_hardening import run_v3_hardening_tests
 
 
@@ -44,13 +44,14 @@ def _test_qa_discovery_and_evidence_unit(triad_mod, tmp_root):
         os.environ["TRIAD_QA_SKILL"] = "ext-qa-peer"
         assert_eq(triad_mod._detect_qa_skill(), "missing", "missing configured TRIAD_QA_SKILL returns 'missing'")
 
-        evil_secret = os.path.join(tmp_root, "not-a-skill.txt")
-        open(evil_secret, "w", encoding="utf-8").write("secret\n")
-        bad_dir = os.path.join(fake_home, ".claude", "skills", "ext-qa-peer")
-        os.makedirs(bad_dir)
-        os.symlink(evil_secret, os.path.join(bad_dir, "SKILL.md"))
-        assert_eq(triad_mod._detect_qa_skill(), "missing", "symlinked SKILL.md pointing to non-SKILL.md file is rejected")
-        os.unlink(os.path.join(bad_dir, "SKILL.md"))
+        if CAN_SYMLINK:
+            evil_secret = os.path.join(tmp_root, "not-a-skill.txt")
+            open(evil_secret, "w", encoding="utf-8").write("secret\n")
+            bad_dir = os.path.join(fake_home, ".claude", "skills", "ext-qa-peer")
+            os.makedirs(bad_dir)
+            os.symlink(evil_secret, os.path.join(bad_dir, "SKILL.md"))
+            assert_eq(triad_mod._detect_qa_skill(), "missing", "symlinked SKILL.md pointing to non-SKILL.md file is rejected")
+            os.unlink(os.path.join(bad_dir, "SKILL.md"))
 
         agents_qa = os.path.join(fake_home, ".agents", "skills", "ext-qa-peer")
         os.makedirs(agents_qa)
@@ -59,8 +60,12 @@ def _test_qa_discovery_and_evidence_unit(triad_mod, tmp_root):
 
         gemini_skills = os.path.join(fake_home, ".gemini", "config", "skills")
         os.makedirs(gemini_skills)
-        os.symlink(agents_qa, os.path.join(gemini_skills, "ext-qa-peer"))
-        assert_eq(triad_mod._detect_qa_skill(), os.path.realpath(agents_qa), "resolves symlinked ~/.gemini/config/skills/<TRIAD_QA_SKILL>")
+        gemini_qa_link = os.path.join(gemini_skills, "ext-qa-peer")
+        make_dir_link(agents_qa, gemini_qa_link)
+        try:
+            assert_eq(triad_mod._detect_qa_skill(), os.path.realpath(agents_qa), "resolves linked ~/.gemini/config/skills/<TRIAD_QA_SKILL>")
+        finally:
+            rm_dir_link(gemini_qa_link)
         wt_a = os.path.join(tmp_root, "ws-wt-a")
         os.makedirs(wt_a)
     finally:
@@ -118,14 +123,14 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "v3 pre-build")
     dummy_tree = "a" * 40
     bad_arg_cases = (
-        (["--qa", "--repro", "--tree", dummy_tree, "--name", "x", "--", "false"], "--qa rejects --repro"),
+        (["--qa", "--repro", "--tree", dummy_tree, "--name", "x", "--", *FALSE_CMD], "--qa rejects --repro"),
         (["--qa", "--e2e", "--record-only", "--tree", dummy_tree, "--name", "x", "--status", "VERIFIED", "--summary", "ok"], "--qa rejects --e2e"),
-        (["--qa", "--tree", dummy_tree, "--name", "x", "--", "true"], "--qa requires --record-only"),
-        (["--qa", "--record-only", "--tree", dummy_tree, "--name", "x", "--status", "VERIFIED", "--summary", "ok", "--", "true"], "--qa rejects trailing cmd"),
+        (["--qa", "--tree", dummy_tree, "--name", "x", "--", *TRUE_CMD], "--qa requires --record-only"),
+        (["--qa", "--record-only", "--tree", dummy_tree, "--name", "x", "--status", "VERIFIED", "--summary", "ok", "--", *TRUE_CMD], "--qa rejects trailing cmd"),
         (["--qa", "--record-only", "--tree", dummy_tree, "--name", "x", "--status", "VERIFIED"], "--qa requires --summary"),
         (["--qa", "--record-only", "--name", "x", "--status", "VERIFIED", "--summary", "ok"], "--qa requires --tree"),
         (["--qa", "--record-only", "--tree", "abc123", "--name", "x", "--status", "VERIFIED", "--summary", "ok"], "--qa rejects non-40-char --tree"),
-        (["--name", "x", "--tree", dummy_tree, "--", "true"], "--tree rejected without --qa"),
+        (["--name", "x", "--tree", dummy_tree, "--", *TRUE_CMD], "--tree rejected without --qa"),
     )
     assert_eq(len(bad_arg_cases), 8, "bad_arg_cases non-empty")
     for bad_args, desc in bad_arg_cases:
@@ -138,7 +143,7 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(run([TRIAD, "post-build", "--ledger", ledger, "--allow-no-e2e", "--defer-e2e-to-qa"]).returncode, 2, "post-build rejects mutually exclusive --allow-no-e2e and --defer-e2e-to-qa")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--allow-no-e2e", "--defer-e2e-to-qa"]).returncode, 2, "prepare-cr rejects mutually exclusive --allow-no-e2e and --defer-e2e-to-qa")
 
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit", "--", "true"]).returncode, 0, "Step 2 L1 unit check")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit", "--", *TRUE_CMD]).returncode, 0, "Step 2 L1 unit check")
     pb_def = json.loads(run([TRIAD, "post-build", "--ledger", ledger, "--defer-e2e-to-qa", "--json"]).stdout)
     assert_eq(pb_def["E2E_POLICY"], "deferred_qa", "post-build --defer-e2e-to-qa sets E2E_POLICY=deferred_qa")
     assert_eq(pb_def["QA_REQUIRED"], True, "post-build --defer-e2e-to-qa locks QA_REQUIRED=True")
@@ -171,17 +176,18 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(r_unver_qa.returncode, 2, "verify --qa blocks before verify-ro locks RO_VERIFIED_TREE")
     assert_true("verify-ro" in r_unver_qa.stderr, "pre-verify-ro --qa stderr names verify-ro")
 
-    sp = os.path.join(ledger, "state.json")
-    ro_orig = p1["RO_FP_BEFORE_FILE"]
-    ro_sym = os.path.join(ledger, "ro-fp-sym.before")
-    os.symlink(ro_orig, ro_sym)
-    st_raw = json.loads(open(sp, encoding="utf-8").read())
-    st_raw["ro_fp_before_file"] = ro_sym
-    open(sp, "w", encoding="utf-8").write(json.dumps(st_raw))
-    assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 3, "verify-ro exits 3 when ro_fp_before_file is a symlink")
-    st_raw["ro_fp_before_file"] = ro_orig
-    open(sp, "w", encoding="utf-8").write(json.dumps(st_raw))
-    os.unlink(ro_sym)
+    if CAN_SYMLINK:
+        sp = os.path.join(ledger, "state.json")
+        ro_orig = p1["RO_FP_BEFORE_FILE"]
+        ro_sym = os.path.join(ledger, "ro-fp-sym.before")
+        os.symlink(ro_orig, ro_sym)
+        st_raw = json.loads(open(sp, encoding="utf-8").read())
+        st_raw["ro_fp_before_file"] = ro_sym
+        open(sp, "w", encoding="utf-8").write(json.dumps(st_raw))
+        assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 3, "verify-ro exits 3 when ro_fp_before_file is a symlink")
+        st_raw["ro_fp_before_file"] = ro_orig
+        open(sp, "w", encoding="utf-8").write(json.dumps(st_raw))
+        os.unlink(ro_sym)
 
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "Step 3 verify-ro locks reviewed tree")
 
@@ -192,10 +198,10 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(r_skip_led.returncode, 2, "deferred_qa blocks VERIFIED ledger claim when QA receipt is absent")
     assert_true("derives PENDING" in r_skip_led.stderr, "deferred_qa ledger stderr proves PENDING derivation")
 
-    r_ro_cmd = json.loads(run([TRIAD, "verify", "--ledger", ledger, "--name", "ro-smoke", "--json", "--", "true"]).stdout)
+    r_ro_cmd = json.loads(run([TRIAD, "verify", "--ledger", ledger, "--name", "ro-smoke", "--json", "--", *TRUE_CMD]).stdout)
     assert_eq(r_ro_cmd["RO_INTEGRITY"], "OK", "frozen-tree read-only command verify passes with RO_INTEGRITY=OK")
 
-    r_mut_cmd = run([TRIAD, "verify", "--ledger", ledger, "--name", "mut-smoke", "--", "python3", "-c", "open('app.py','a').write('\\n# dirty\\n')"])
+    r_mut_cmd = run([TRIAD, "verify", "--ledger", ledger, "--name", "mut-smoke", "--", sys.executable, "-c", "open('app.py','a').write('\\n# dirty\\n')"])
     assert_eq(r_mut_cmd.returncode, 3, "frozen-tree command mutating worktree exits 3 (RO taint)")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["RO_VERIFIED_TREE"], "", "mutating frozen command revokes RO_VERIFIED_TREE")
     recs_after_mut = json.loads(open(os.path.join(ledger, "verify-receipts.json"), encoding="utf-8").read())
@@ -241,7 +247,7 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--from-reviewed"]).returncode, 0, "R2 snapshot-pre-fix after QA product bug")
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n\ndef fixed():\n    return 1\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "R2 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit", "--", "true"]).returncode, 0, "R2 unit verify")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit", "--", *TRUE_CMD]).returncode, 0, "R2 unit verify")
     p2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--defer-e2e-to-qa", "--json"]).stdout)
     r2_tree = p2["REVIEWED_TREE"]
     assert_eq(p2["E2E_POLICY"], "deferred_qa", "R2 prepare-cr sets E2E_POLICY=deferred_qa")
@@ -300,7 +306,7 @@ def _test_qa_retest_persists_across_local_e2e_repair(tmp_root):
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\ndef mul(a, b):\n    return a * b\n")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "persist R1 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core-e2e", "--", "true"]).returncode, 0, "persist R1 local E2E")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core-e2e", "--", *TRUE_CMD]).returncode, 0, "persist R1 local E2E")
     p1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p1["QA_REQUIRED"], False, "local_e2e task starts with QA_REQUIRED=False")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "persist R1 verify-ro")
@@ -310,7 +316,7 @@ def _test_qa_retest_persists_across_local_e2e_repair(tmp_root):
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--from-reviewed"]).returncode, 0, "persist R2 snapshot-pre-fix")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8").write("\ndef div(a, b):\n    return a / b\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "persist R2 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core-e2e", "--", "true"]).returncode, 0, "persist R2 local E2E")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core-e2e", "--", *TRUE_CMD]).returncode, 0, "persist R2 local E2E")
     p2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p2["E2E_POLICY"], "local_e2e", "persist R2 keeps local_e2e pre-CR policy")
     assert_eq(p2["QA_REQUIRED"], True, "persist R2 retains task-level QA_REQUIRED=True across repair round")
@@ -333,7 +339,7 @@ def _test_qa_retest_persists_across_local_e2e_repair(tmp_root):
     hooks_dir = os.path.join(tmp_root, "commit-hooks")
     os.makedirs(hooks_dir)
     cm_hook = os.path.join(hooks_dir, "commit-msg")
-    open(cm_hook, "w", encoding="utf-8").write("#!/bin/sh\ngrep -q '^feat:' \"$1\" || { echo 'bad msg' >&2; exit 1; }\n")
+    open(cm_hook, "w", encoding="utf-8", newline="\n").write("#!/bin/sh\ngrep -q '^feat:' \"$1\" || { echo 'bad msg' >&2; exit 1; }\n")
     os.chmod(cm_hook, 0o755)
     assert_eq(run(["git", "-C", wt, "config", "core.hooksPath", hooks_dir]).returncode, 0, "enable test commit-msg hook")
     assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "bad message"]).returncode, 1, "commit-msg hook rejection returns rc=1")
@@ -342,7 +348,7 @@ def _test_qa_retest_persists_across_local_e2e_repair(tmp_root):
 
     os.unlink(cm_hook)
     pc_hook = os.path.join(hooks_dir, "pre-commit")
-    open(pc_hook, "w", encoding="utf-8").write("#!/bin/sh\necho '# hook edit' >> app.py\ngit add app.py\n")
+    open(pc_hook, "w", encoding="utf-8", newline="\n").write("#!/bin/sh\necho '# hook edit' >> app.py\ngit add app.py\n")
     os.chmod(pc_hook, 0o755)
     assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: hook rewrites"]).returncode, 4, "mutating pre-commit hook soft-resets and exits 4")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["RO_VERIFIED_TREE"], "", "exit 4 hook mutation revokes RO_VERIFIED_TREE")
@@ -367,8 +373,9 @@ def _test_stripped_exec_bits_end_to_end(tmp_root):
         for fn in fns:
             os.chmod(os.path.join(dp, fn), 0o644)
     triad_no_exec = os.path.join(skill_copy, "scripts", "triad")
-    assert_true(not os.access(triad_no_exec, os.X_OK), "copied triad script has +x stripped")
-    assert_true(not os.access(os.path.join(skill_copy, "scripts", "init-worktree.sh"), os.X_OK), "copied init-worktree.sh has +x stripped")
+    if os.name != "nt":
+        assert_true(not os.access(triad_no_exec, os.X_OK), "copied triad script has +x stripped")
+        assert_true(not os.access(os.path.join(skill_copy, "scripts", "init-worktree.sh"), os.X_OK), "copied init-worktree.sh has +x stripped")
 
     repo = os.path.join(tmp_root, "no-exec-repo")
     _make_repo(repo)
@@ -379,7 +386,7 @@ def _test_stripped_exec_bits_end_to_end(tmp_root):
     open(allowed, "w", encoding="utf-8").write("app.py\n")
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write("x = 2\n")
     assert_eq(run(cli + ["pre-build", "--ledger", ledger]).returncode, 0, "no-exec pre-build succeeds")
-    assert_eq(run(cli + ["verify", "--ledger", ledger, "--e2e", "--name", "e2e", "--", "true"]).returncode, 0, "no-exec verify --e2e succeeds")
+    assert_eq(run(cli + ["verify", "--ledger", ledger, "--e2e", "--name", "e2e", "--", *TRUE_CMD]).returncode, 0, "no-exec verify --e2e succeeds")
     assert_eq(run(cli + ["post-build", "--ledger", ledger]).returncode, 0, "no-exec post-build succeeds")
     assert_eq(run(cli + ["prepare-cr", "--ledger", ledger, "--scope", "full"]).returncode, 0, "no-exec prepare-cr succeeds")
     assert_eq(run(cli + ["check-handoff", "--ledger", ledger]).returncode, 0, "no-exec check-handoff succeeds")

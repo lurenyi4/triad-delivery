@@ -5,12 +5,13 @@ import shutil
 import sys
 
 from . import anti_anchor, handoffs
+from .triad_compat import is_link_or_reparse, strip_trailing_sep
 from .triad_receipts import check_blocking_receipts, receipt_kind, repro_receipts, write_sanitized_evidence
 from .triad_state import (
-    BUILD_AND_REVIEW_EPHEMERAL_KEYS, LIFECYCLE_SH, MAX_AUTO_ROUNDS, active_e2e_policy, append_unique,
+    BUILD_AND_REVIEW_EPHEMERAL_KEYS, LIFECYCLE_SH, MAX_AUTO_ROUNDS, MAX_LOCAL_AUTO_ROUNDS, active_e2e_policy, append_unique,
     check_frozen_ro_live, clean_git_env, cycle_prefix, cycle_tag, emit_kv_or_json, enforce_frozen_ro,
     fail, ledger_lock, load_state, make_isolated_temp_dir, make_round_key, norm_rc, parse_kv_lines,
-    paths_overlap, read_state_unlocked, reserve_fresh_path, resolve_e2e_policy, resolve_ledger,
+    paths_overlap, read_state_unlocked, require_bash, reserve_fresh_path, resolve_e2e_policy, resolve_ledger,
     run_capture, run_git, write_state_unlocked,
 )
 from .triad_verify import execute_post_build, run_hygiene_gate
@@ -34,8 +35,8 @@ def _first_heading(path):
 
 
 def _check_input_dir_safe(path, label, wt, ledger_dir):
-    norm = path.rstrip(os.sep) or os.sep
-    if os.path.islink(norm) or not os.path.isdir(norm):
+    norm = strip_trailing_sep(path)
+    if is_link_or_reparse(norm) or not os.path.isdir(norm):
         fail(f"{label} must be an existing non-symlink directory: {path}")
     real = os.path.realpath(norm)
     if paths_overlap(real, wt) or paths_overlap(real, ledger_dir):
@@ -174,13 +175,13 @@ def cmd_prepare_cr(args):
         if scope == "full":
             in_full = make_isolated_temp_dir(f"triad-r{rnd}-full-", st["worktree_dir"], ledger_dir)
             created.append(in_full)
-            cmd = ["bash", LIFECYCLE_SH, "prepare-cr", st["worktree_dir"], vfp, ro_out, st["master_base_sha"], in_full]
+            cmd = [require_bash(), LIFECYCLE_SH, "prepare-cr", st["worktree_dir"], vfp, ro_out, st["master_base_sha"], in_full]
         else:
             in_full = make_isolated_temp_dir(f"triad-r{rnd}-full-", st["worktree_dir"], ledger_dir)
             created.append(in_full)
             in_foc = make_isolated_temp_dir(f"triad-r{rnd}-foc-", st["worktree_dir"], ledger_dir)
             created.append(in_foc)
-            cmd = ["bash", LIFECYCLE_SH, "prepare-cr", st["worktree_dir"], vfp, ro_out, st["master_base_sha"], in_full, pre_fix, in_foc]
+            cmd = [require_bash(), LIFECYCLE_SH, "prepare-cr", st["worktree_dir"], vfp, ro_out, st["master_base_sha"], in_full, pre_fix, in_foc]
 
         res = run_capture(cmd, env=clean_git_env())
         if res.returncode != 0:
@@ -383,7 +384,7 @@ def cmd_verify_ro(args):
     ro_fp = st.get("ro_fp_before_file", "")
     if not ro_fp:
         fail("RO_FP_BEFORE_FILE is unset. Run 'scripts/triad prepare-cr --ledger <LEDGER_DIR>' first.", code=3)
-    if os.path.islink(ro_fp) or not os.path.isfile(ro_fp) or os.path.getsize(ro_fp) == 0 or check_frozen_ro_live(st["worktree_dir"], ro_fp) != 0:
+    if is_link_or_reparse(ro_fp) or not os.path.isfile(ro_fp) or os.path.getsize(ro_fp) == 0 or check_frozen_ro_live(st["worktree_dir"], ro_fp) != 0:
         enforce_frozen_ro(ledger_dir, st, mark_verified=False, capture=False)
     verify_unanchored_handoffs(ledger_dir, st)
     enforce_frozen_ro(ledger_dir, st, mark_verified=True, capture=False)
@@ -417,7 +418,7 @@ def cmd_next_gpt_cycle(args):
         gpt_base = reviewed_tree
     else:
         ro_fp = st.get("ro_fp_before_file", "")
-        if not ro_fp or os.path.islink(ro_fp) or not os.path.isfile(ro_fp) or os.path.getsize(ro_fp) == 0:
+        if not ro_fp or is_link_or_reparse(ro_fp) or not os.path.isfile(ro_fp) or os.path.getsize(ro_fp) == 0:
             enforce_frozen_ro(ledger_dir, st)
         if check_frozen_ro_live(wt, ro_fp) != 0:
             fail(
@@ -442,6 +443,7 @@ def cmd_next_gpt_cycle(args):
         cur_st["round"] = 1
         cur_st["last_prepared_round"] = 0
         cur_st["local_closing_round"] = 0
+        cur_st["local_closing_limit"] = MAX_LOCAL_AUTO_ROUNDS
         cur_st["pre_build_gen"] = cur_st.get("pre_build_gen", 0) + 1
         cur_st["gpt_base_tree"] = gpt_base
         append_unique(cur_st.setdefault("gpt_handoff_trees", []), gpt_base)

@@ -5,6 +5,7 @@ import shutil
 import sys
 
 from . import anti_anchor, handoffs
+from .triad_compat import is_link_or_reparse, strip_trailing_sep
 from .triad_review import _other_review_dirs, enforce_handoff_clean
 from .triad_state import (
     append_unique,
@@ -48,8 +49,8 @@ def _check_nongit_brainstorm_nav(wt, ledger_dir=""):
 
 
 def _validate_dir(raw_path, label):
-    norm = (raw_path or "").rstrip(os.sep) or os.sep
-    if not raw_path or os.path.islink(norm) or not os.path.isdir(norm):
+    norm = strip_trailing_sep(raw_path)
+    if not raw_path or is_link_or_reparse(norm) or not os.path.isdir(norm):
         fail(f"{label} must be an existing non-symlink directory: {raw_path or '<empty>'}")
     return os.path.realpath(norm)
 

@@ -3,8 +3,15 @@
 import os
 import shutil
 import sys
-import tempfile
 
+from .triad_compat import (
+    find_active_junctions,
+    is_fs_root,
+    is_link_or_reparse,
+    platform_forbidden_roots,
+    platform_temp_parents,
+    strip_trailing_sep,
+)
 from .triad_receipts import check_blocking_receipts
 from .triad_review import verify_unanchored_handoffs
 from .triad_state import (
@@ -24,6 +31,7 @@ from .triad_state import (
     parse_kv_lines,
     path_inside,
     paths_overlap,
+    require_bash,
     resolve_ledger,
     run_capture,
     run_git,
@@ -65,7 +73,7 @@ def cmd_commit(args):
         return
 
     res = run_capture(
-        ["bash", COMMIT_SH, st["worktree_dir"], st["worktree_base_sha"], reviewed_tree, args.message],
+        [require_bash(), COMMIT_SH, st["worktree_dir"], st["worktree_base_sha"], reviewed_tree, args.message],
         env=clean_git_env(),
     )
     if res.stdout:
@@ -110,27 +118,14 @@ def list_registered_worktrees(repo_dir):
 def safe_to_remove(path, repo_dir, protected_roots, allowed_parents=None):
     if not path:
         return False
-    norm_raw = path.rstrip(os.sep) or os.sep
-    if os.path.islink(norm_raw):
+    norm_raw = strip_trailing_sep(path)
+    if is_link_or_reparse(norm_raw):
         return False
     rp = os.path.realpath(norm_raw)
-    forbidden_exact = {
-        os.sep,
-        os.path.realpath(os.path.expanduser("~")),
-        os.path.realpath("/tmp"),
-        os.path.realpath(tempfile.gettempdir()),
-        "/tmp",
-        "/private/tmp",
-        "/var",
-        "/private/var",
-        "/private",
-        "/Users",
-        "/home",
-        "/etc",
-        "/usr",
-        "/System",
-    }
-    if rp in forbidden_exact or any(samefile_safe(rp, f) for f in forbidden_exact):
+    if is_fs_root(rp):
+        return False
+    forbidden_exact = platform_forbidden_roots()
+    if rp in forbidden_exact or any(os.path.normcase(rp) == os.path.normcase(f) or samefile_safe(rp, f) for f in forbidden_exact):
         return False
     if paths_overlap(rp, repo_dir) or paths_overlap(rp, SKILL_DIR):
         return False
@@ -178,7 +173,7 @@ def cmd_cleanup(args):
         if chk.returncode != 0:
             fail(f"invalid git branch name for --bind-branch: {bind_branch}")
 
-    if os.path.islink(wt.rstrip(os.sep) or os.sep):
+    if is_link_or_reparse(wt):
         fail(f"refusing to touch symlinked worktree path: {wt}")
     wt_exists = os.path.isdir(wt)
     wt_head = ""
@@ -216,6 +211,12 @@ def cmd_cleanup(args):
             need_branch_update = True
 
     if wt_exists and not args.keep_worktree:
+        wt_juncs = find_active_junctions(wt, include_ignored=True)
+        if wt_juncs:
+            fail(
+                f"refusing to remove worktree containing Windows NTFS junction(s) ({', '.join(wt_juncs)}); "
+                "remove junctions safely (rmdir) or pass --keep-worktree to avoid deleting external targets."
+            )
         if not args.force:
             porc = run_git(wt, ["status", "--porcelain", "-uall"])
             if porc.returncode != 0:
@@ -255,7 +256,7 @@ def cmd_cleanup(args):
     if args.keep_worktree and wt_real:
         append_unique(protected_roots, wt_real)
 
-    allowed_temp_parents = [os.path.realpath("/tmp"), os.path.realpath(tempfile.gettempdir()), ledger_dir]
+    allowed_temp_parents = platform_temp_parents(ledger_dir)
 
     remove_dirs = []
     seen_dirs = set()
@@ -263,7 +264,7 @@ def cmd_cleanup(args):
         for p in st.get(bucket, []):
             if not p or not os.path.lexists(p):
                 continue
-            if os.path.islink(p.rstrip(os.sep) or os.sep) or not os.path.isdir(p):
+            if is_link_or_reparse(p) or not os.path.isdir(p):
                 fail(f"refusing to delete non-directory or symlink recorded in {bucket}: {p}")
             if not safe_to_remove(p, repo_dir, protected_roots, allowed_parents=allowed_temp_parents):
                 fail(f"refusing to delete unsafe recorded directory: {p}")
@@ -277,7 +278,7 @@ def cmd_cleanup(args):
     for p in st.get("extra_files", []):
         if not p or not os.path.lexists(p):
             continue
-        if os.path.islink(p.rstrip(os.sep) or os.sep) or not os.path.isfile(p):
+        if is_link_or_reparse(p) or not os.path.isfile(p):
             fail(f"refusing to delete non-file or symlink recorded in extra_files: {p}")
         if not safe_to_remove(p, repo_dir, protected_roots, allowed_parents=allowed_temp_parents):
             fail(f"refusing to delete unsafe recorded file: {p}")
@@ -291,6 +292,10 @@ def cmd_cleanup(args):
 
     remove_dirs.sort(key=lambda d: len(d), reverse=True)
     all_remove_dirs = [d for d in remove_dirs if d != ledger_dir] + [ledger_dir]
+    for d in all_remove_dirs:
+        d_juncs = find_active_junctions(d, include_ignored=True)
+        if d_juncs:
+            fail(f"refusing to remove directory containing Windows NTFS junction(s) ({d}: {', '.join(d_juncs)})")
 
     plan = {
         "DRY_RUN": bool(args.dry_run),

@@ -7,7 +7,7 @@ import os
 import shutil
 import sys
 
-from test_helpers import REAL_SKILL, SCRIPTS, TRIAD, assert_eq, assert_true, git_commit, run
+from test_helpers import CAN_SYMLINK, FALSE_CMD, REAL_SKILL, SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, git_commit, make_dir_link, rm_dir_link, run
 
 
 def run_hygiene_matrix(wt, ledger, allowed):
@@ -308,7 +308,7 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     assert_eq(git_commit(ff_repo, "-m", "base").returncode, 0, "commit demo-ff base")
     base_ff_sha = run(["git", "-C", ff_repo, "rev-parse", "HEAD"]).stdout.strip()
 
-    with open(os.path.join(ff_repo, "verify-app"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(ff_repo, "verify-app"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write("#!/bin/sh\necho ok\n")
     with open(os.path.join(ff_repo, "svc.py"), "w", encoding="utf-8") as fh:
         fh.write("V = 2\n")
@@ -363,7 +363,7 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ff_init["LEDGER_DIR"], "--scope", "dual", "--allow-no-verify"]).returncode, 2, "prepare-cr --scope dual fails before execute_post_build")
     assert_eq(json.loads(open(sp_ff, encoding="utf-8").read()).get("allow_no_verify_tree"), "", "failed prepare-cr did NOT persist allow_no_verify_tree")
 
-    inflight_cmd = f"import subprocess, sys; r=subprocess.run([sys.executable,'-B',{TRIAD!r},'verify','--ledger',{ff_init['LEDGER_DIR']!r},'--repro','--name','inf','--','false']); assert r.returncode==2"
+    inflight_cmd = f"import subprocess, sys; r=subprocess.run([sys.executable,'-B',{TRIAD!r},'verify','--ledger',{ff_init['LEDGER_DIR']!r},'--repro','--name','inf','--',sys.executable,'-c','raise SystemExit(1)']); assert r.returncode==2"
     assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--e2e", "--name", "oos", "--", sys.executable, "-c", inflight_cmd]).returncode, 0, "in-flight verify blocks concurrent --repro before finishing")
     open(os.path.join(ff_init["WORKTREE_DIR"], "verify-app"), "a", encoding="utf-8").write("# dirty\n")
     pb2 = json.loads(run([TRIAD, "pre-build", "--ledger", ff_init["LEDGER_DIR"], "--json"]).stdout)
@@ -372,7 +372,7 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     assert_eq(r_no_res.returncode, 2, "repeated pre-build cannot resurrect older-generation receipt for same tree")
     assert_true("no VERIFIED receipt" in r_no_res.stderr, "older-generation receipt rejected as missing VERIFIED receipt")
 
-    assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--e2e", "--name", "oos2", "--", "true"]).returncode, 0, "second clean verify before out-of-scope drift")
+    assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--e2e", "--name", "oos2", "--", *TRUE_CMD]).returncode, 0, "second clean verify before out-of-scope drift")
     open(os.path.join(ff_init["WORKTREE_DIR"], "verify-app"), "a", encoding="utf-8").write("# dirty2\n")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ff_init["LEDGER_DIR"], "--scope", "full"]).returncode, 2, "auto-post-build fails on out-of-scope drift")
     st_drift = json.loads(open(sp_ff, encoding="utf-8").read())
@@ -384,14 +384,14 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     assert_true("no VERIFIED receipt" in r_retry_cr.stderr, "post-drift retry fails specifically on missing VERIFIED receipt")
 
     race_cmd = f"import json; p={sp_ff!r}; d=json.load(open(p)); d['pre_build_gen']=d.get('pre_build_gen',0)+1; json.dump(d,open(p,'w'))"
-    r_race = run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--name", "stale-race", "--", "python3", "-c", race_cmd])
+    r_race = run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--name", "stale-race", "--", sys.executable, "-c", race_cmd])
     assert_eq(r_race.returncode, 2, "concurrent verify discards stale receipt when pre_build_gen changed in flight")
     assert_true("stale receipt discarded" in r_race.stderr, "concurrent verify stderr explains stale receipt discarded")
     rec_file = os.path.join(ff_init["LEDGER_DIR"], "verify-receipts.json")
     assert_true(not any(r.get("name") == "stale-race" for r in json.loads(open(rec_file, encoding="utf-8").read())), "discarded stale-race receipt was NOT persisted")
 
     pb_u = json.loads(run([TRIAD, "pre-build", "--ledger", ff_init["LEDGER_DIR"], "--json"]).stdout)
-    assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--e2e", "--name", "u-ok", "--", "true"]).returncode, 0, "verify --e2e on uncommitted task")
+    assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--e2e", "--name", "u-ok", "--", *TRUE_CMD]).returncode, 0, "verify --e2e on uncommitted task")
     r_p_r1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ff_init["LEDGER_DIR"], "--scope", "full", "--json"]).stdout)
     r_raw_tree = run([TRIAD, "record-ledger", "--ledger", ff_init["LEDGER_DIR"], "--ledger-file", ff_ledger, "--commit-sha", pb_u["TREE_PRE_BUILD"], "--verify-status", "VERIFIED"])
     assert_eq(r_raw_tree.returncode, 2, "uncommitted task rejects raw tree SHA as --commit-sha")
@@ -409,7 +409,7 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
 
     with open(os.path.join(ff_init["WORKTREE_DIR"], "svc.py"), "a", encoding="utf-8") as fh:
         fh.write("V = 5\n")
-    assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--repro", "--name", "cross-tree", "--", "false"]).returncode, 2, "verify --repro rejects cross-tree late repro after target verification started")
+    assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--repro", "--name", "cross-tree", "--", *FALSE_CMD]).returncode, 2, "verify --repro rejects cross-tree late repro after target verification started")
 
     scratch_ledger = os.path.join(tmp_root, "scratch-seats.tsv")
     r_omit_seats = run([TRIAD, "record-ledger", "--ledger", ff_init["LEDGER_DIR"], "--ledger-file", scratch_ledger, "--verify-status", "PENDING", "--json"])
@@ -422,17 +422,22 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     r_bad_stats = run([TRIAD, "stats", "--ledger-file", bad_ledger])
     assert_eq(r_bad_stats.returncode, 2, "triad stats fails cleanly (exit 2) when ledger path is a directory")
     assert_true("ERROR:" in r_bad_stats.stderr, "triad stats emits ERROR: instead of traceback on directory ledger")
-    fifo_ledger = os.path.join(tmp_root, "ledger.fifo")
-    os.mkfifo(fifo_ledger)
-    assert_eq(run([TRIAD, "record-ledger", "--ledger-file", fifo_ledger, "--task", "x", "--repo", "r", "--verify-status", "PENDING"]).returncode, 2, "record-ledger rejects FIFO ledger without hanging")
-    broken_sym = os.path.join(tmp_root, "broken-ledger.tsv")
-    os.symlink(os.path.join(tmp_root, "does-not-exist.tsv"), broken_sym)
-    assert_eq(run([TRIAD, "stats", "--ledger-file", broken_sym]).returncode, 2, "stats rejects broken-symlink ledger (exit 2)")
-    assert_eq(run([TRIAD, "audit-escapes", "--repo-dir", ff_repo, "--ledger-file", broken_sym]).returncode, 2, "audit-escapes rejects broken-symlink ledger (exit 2)")
-    assert_eq(run([TRIAD, "record-ledger", "--ledger-file", broken_sym, "--task", "x", "--repo", "r", "--verify-status", "PENDING"]).returncode, 2, "record-ledger rejects broken-symlink ledger")
-    r_ref_init = run([TRIAD, "init", ff_repo, "ff-ref", "--start-ref", base_ff_sha, "--json"], env={"TRIAD_LEDGER_FILE": broken_sym})
-    assert_eq(r_ref_init.returncode, 0, "init rejects broken-symlink ledger cleanly and falls back")
-    assert_true("WARN:" in r_ref_init.stderr, "init emits advisory WARN on broken-symlink ledger")
+    if hasattr(os, "mkfifo"):
+        fifo_ledger = os.path.join(tmp_root, "ledger.fifo")
+        os.mkfifo(fifo_ledger)
+        assert_eq(run([TRIAD, "record-ledger", "--ledger-file", fifo_ledger, "--task", "x", "--repo", "r", "--verify-status", "PENDING"]).returncode, 2, "record-ledger rejects FIFO ledger without hanging")
+    if CAN_SYMLINK:
+        broken_sym = os.path.join(tmp_root, "broken-ledger.tsv")
+        os.symlink(os.path.join(tmp_root, "does-not-exist.tsv"), broken_sym)
+        assert_eq(run([TRIAD, "stats", "--ledger-file", broken_sym]).returncode, 2, "stats rejects broken-symlink ledger (exit 2)")
+        assert_eq(run([TRIAD, "audit-escapes", "--repo-dir", ff_repo, "--ledger-file", broken_sym]).returncode, 2, "audit-escapes rejects broken-symlink ledger (exit 2)")
+        assert_eq(run([TRIAD, "record-ledger", "--ledger-file", broken_sym, "--task", "x", "--repo", "r", "--verify-status", "PENDING"]).returncode, 2, "record-ledger rejects broken-symlink ledger")
+        ref_env = {"TRIAD_LEDGER_FILE": broken_sym}
+    else:
+        ref_env = {"TRIAD_LEDGER_FILE": bad_ledger}
+    r_ref_init = run([TRIAD, "init", ff_repo, "ff-ref", "--start-ref", base_ff_sha, "--json"], env=ref_env)
+    assert_eq(r_ref_init.returncode, 0, "init rejects non-regular ledger cleanly and falls back")
+    assert_true("WARN:" in r_ref_init.stderr, "init emits advisory WARN on non-regular ledger")
     ref_init = json.loads(r_ref_init.stdout)
     assert_eq(ref_init["REPO_HISTORY_RUNS"], 0, "non-regular ledger falls back to REPO_HISTORY_RUNS=0")
     assert_eq(ref_init["VERIFY_INFRA"], "none", "VERIFY_INFRA inspects worktree at --start-ref")
@@ -442,6 +447,7 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     with open(ff_ledger, "ab") as fh:
         fh.write(raw_other_row)
     os.chmod(ff_ledger, 0o644)
+    mode_before = os.stat(ff_ledger).st_mode & 0o777
     r_aud_ro = run([TRIAD, "audit-escapes", "--repo-dir", ff_repo, "--ledger-file", ff_ledger, "--json"])
     assert_eq(r_aud_ro.returncode, 0, "audit-escapes read-only succeeds")
     aud_ro = json.loads(r_aud_ro.stdout)
@@ -453,7 +459,7 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     r_aud_up = run([TRIAD, "audit-escapes", "--repo-dir", ff_repo, "--ledger-file", ff_ledger, "--update", "--json"])
     assert_eq(r_aud_up.returncode, 0, "audit-escapes --update succeeds")
     assert_eq(json.loads(r_aud_up.stdout)["UPDATED_ROWS"], 2, "audit-escapes --update backfilled 2 reverted rows")
-    assert_eq(os.stat(ff_ledger).st_mode & 0o777, 0o644, "audit-escapes --update preserves original ledger permissions")
+    assert_eq(os.stat(ff_ledger).st_mode & 0o777, mode_before, "audit-escapes --update preserves original ledger permissions")
     assert_true(raw_other_row in open(ff_ledger, "rb").read(), "audit-escapes --update preserves unrelated row bytes and CRLF losslessly")
     ino_before = os.stat(ff_ledger).st_ino
     st_after = json.loads(run([TRIAD, "stats", "--ledger-file", ff_ledger, "--json"]).stdout)
@@ -476,11 +482,16 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     assert_true(any("circuit-breaker.md" in e for e in hf_mod.scan_handoff(hb, "focused", worktree_dir=ff_repo)), "scan_handoff still blocks references/circuit-breaker.md in other repos")
     sym_dir_wt, sym_file_wt = os.path.join(tmp_root, "sym-dir-wt"), os.path.join(tmp_root, "sym-file-wt")
     os.makedirs(sym_dir_wt)
-    os.symlink(os.path.join(REAL_SKILL, "references"), os.path.join(sym_dir_wt, "references"))
-    os.makedirs(os.path.join(sym_file_wt, "references"))
-    os.symlink(os.path.join(REAL_SKILL, "references", "circuit-breaker.md"), os.path.join(sym_file_wt, "references", "circuit-breaker.md"))
-    assert_true(any("circuit-breaker.md" in e for e in hf_mod.scan_handoff(hb, "focused", worktree_dir=sym_dir_wt)), "scan_handoff rejects symlinked references/ dir")
-    assert_true(any("circuit-breaker.md" in e for e in hf_mod.scan_handoff(hb, "focused", worktree_dir=sym_file_wt)), "scan_handoff rejects symlinked circuit-breaker.md file")
+    sym_ref_dir = os.path.join(sym_dir_wt, "references")
+    make_dir_link(os.path.join(REAL_SKILL, "references"), sym_ref_dir)
+    try:
+        assert_true(any("circuit-breaker.md" in e for e in hf_mod.scan_handoff(hb, "focused", worktree_dir=sym_dir_wt)), "scan_handoff rejects symlinked references/ dir")
+    finally:
+        rm_dir_link(sym_ref_dir)
+    if CAN_SYMLINK:
+        os.makedirs(os.path.join(sym_file_wt, "references"))
+        os.symlink(os.path.join(REAL_SKILL, "references", "circuit-breaker.md"), os.path.join(sym_file_wt, "references", "circuit-breaker.md"))
+        assert_true(any("circuit-breaker.md" in e for e in hf_mod.scan_handoff(hb, "focused", worktree_dir=sym_file_wt)), "scan_handoff rejects symlinked circuit-breaker.md file")
     for bad_tok in ("See circuit-breaker.md", "See /tmp/references/circuit-breaker.md", "See References/circuit-breaker.md", "See references\\circuit-breaker.md"):
         with open(hb, "w", encoding="utf-8") as fh:
             fh.write(f"# Review\n{bad_tok}\n")

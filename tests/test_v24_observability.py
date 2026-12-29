@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 
-from test_helpers import SCRIPTS, TRIAD, assert_eq, assert_true, fill_slots, git_commit, run
+from test_helpers import CAN_SYMLINK, SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, fill_slots, git_commit, make_dir_link, rm_dir_link, run
 
 
 def run_v24_observability_tests(triad_mod, tmp_root):
@@ -30,7 +30,7 @@ def run_v24_observability_tests(triad_mod, tmp_root):
         os.makedirs(os.path.join(inf_repo, rel_dir), exist_ok=True)
     with open(os.path.join(inf_repo, ".agents/skills/verify-cli/SKILL.md"), "w", encoding="utf-8") as fh:
         fh.write("# verify-cli\n")
-    with open(os.path.join(inf_repo, "scripts/verify_smoke.sh"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(inf_repo, "scripts/verify_smoke.sh"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write("#!/bin/sh\necho ok\n")
     with open(os.path.join(inf_repo, "features/README.md"), "w", encoding="utf-8") as fh:
         fh.write("# Feature Map\n")
@@ -39,27 +39,41 @@ def run_v24_observability_tests(triad_mod, tmp_root):
     os.makedirs(outside_dir)
     with open(os.path.join(outside_dir, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# escaped\n")
-    os.symlink(outside_dir, os.path.join(inf_repo, ".agents/skills/verify-symlink-escape"))
-    os.symlink(os.path.join(outside_dir, "README.md"), os.path.join(inf_repo, "verify-root-symlink"))
-
-    found = triad_mod._detect_verify_infra(inf_repo)
-    expected_found = [
-        ".agents/skills/verify-cli",
-        ".claude/skills/verify-web",
-        ".cursor/skills/verify-ui",
-        ".gemini/skills/verify_api",
-        "features/README.md",
-        "scripts/verify_smoke.sh",
-    ]
-    assert_eq(found, expected_found, "detect_verify_infra finds all skill dirs + features/README.md and skips symlinks")
+    esc_dir_link = os.path.join(inf_repo, ".agents/skills/verify-symlink-escape")
+    esc_file_link = os.path.join(inf_repo, "verify-root-symlink")
+    make_dir_link(outside_dir, esc_dir_link)
+    if CAN_SYMLINK:
+        os.symlink(os.path.join(outside_dir, "README.md"), esc_file_link)
+    try:
+        found = triad_mod._detect_verify_infra(inf_repo)
+        expected_found = [
+            ".agents/skills/verify-cli",
+            ".claude/skills/verify-web",
+            ".cursor/skills/verify-ui",
+            ".gemini/skills/verify_api",
+            "features/README.md",
+            "scripts/verify_smoke.sh",
+        ]
+        assert_eq(found, expected_found, "detect_verify_infra finds all skill dirs + features/README.md and skips symlinks/junctions")
+    finally:
+        rm_dir_link(esc_dir_link)
+        if CAN_SYMLINK and os.path.lexists(esc_file_link):
+            os.unlink(esc_file_link)
 
     sym_parent_repo = os.path.join(tmp_root, "v24-sym-parent")
-    os.makedirs(sym_parent_repo)
-    os.symlink(os.path.join(inf_repo, ".cursor"), os.path.join(sym_parent_repo, ".cursor"))
-    os.symlink(os.path.join(inf_repo, "features"), os.path.join(sym_parent_repo, "features"))
     os.makedirs(os.path.join(sym_parent_repo, ".agents"))
-    os.symlink(os.path.join(inf_repo, ".agents/skills"), os.path.join(sym_parent_repo, ".agents/skills"))
-    assert_eq(triad_mod._detect_verify_infra(sym_parent_repo), [], "detect_verify_infra rejects symlinked ancestor dirs (.cursor, .agents/skills, features)")
+    sp_cur = os.path.join(sym_parent_repo, ".cursor")
+    sp_feat = os.path.join(sym_parent_repo, "features")
+    sp_skills = os.path.join(sym_parent_repo, ".agents/skills")
+    make_dir_link(os.path.join(inf_repo, ".cursor"), sp_cur)
+    make_dir_link(os.path.join(inf_repo, "features"), sp_feat)
+    make_dir_link(os.path.join(inf_repo, ".agents/skills"), sp_skills)
+    try:
+        assert_eq(triad_mod._detect_verify_infra(sym_parent_repo), [], "detect_verify_infra rejects symlinked/junctioned ancestor dirs (.cursor, .agents/skills, features)")
+    finally:
+        rm_dir_link(sp_cur)
+        rm_dir_link(sp_feat)
+        rm_dir_link(sp_skills)
 
     run(["git", "add", ".cursor", ".agents/skills/verify-cli", ".gemini", ".claude", "scripts", "features"], cwd=inf_repo)
     assert_eq(git_commit(inf_repo, "-m", "add verify infra").returncode, 0, "commit v24 verify infra")
@@ -214,7 +228,7 @@ def run_v24_observability_tests(triad_mod, tmp_root):
     with open(os.path.join(g_wt, "svc.py"), "w", encoding="utf-8") as fh:
         fh.write("V = 1\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", g_ledger]).returncode, 0, "guard test R1 pre-build")
-    assert_eq(run([TRIAD, "verify", "--ledger", g_ledger, "--e2e", "--name", "r1", "--", "true"]).returncode, 0, "guard test R1 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", g_ledger, "--e2e", "--name", "r1", "--", *TRUE_CMD]).returncode, 0, "guard test R1 verify --e2e")
     g_p1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", g_ledger, "--scope", "full", "--json"]).stdout)
     with open(os.path.join(g_wt, "svc.py"), "a", encoding="utf-8") as fh:
         fh.write("V = 2\n")
@@ -230,7 +244,7 @@ def run_v24_observability_tests(triad_mod, tmp_root):
     r_rec = json.loads(run([TRIAD, "snapshot-pre-fix", "--ledger", g_ledger, "--from-reviewed", "--json"]).stdout)
     assert_eq(r_rec["PRE_FIX_TREE"], g_p1["REVIEWED_TREE"], "snapshot-pre-fix --from-reviewed recovers R1 tree via last_reviewed_tree")
     assert_eq(r_rec["ROUND"], 2, "recovered snapshot keeps ROUND=2")
-    assert_eq(run([TRIAD, "verify", "--ledger", g_ledger, "--e2e", "--name", "r2", "--", "true"]).returncode, 0, "guard test R2 verify --e2e")
+    assert_eq(run([TRIAD, "verify", "--ledger", g_ledger, "--e2e", "--name", "r2", "--", *TRUE_CMD]).returncode, 0, "guard test R2 verify --e2e")
     g_p2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", g_ledger, "--scope", "dual", "--json"]).stdout)
     with open(os.path.join(g_p2["INPUT_FOCUSED_DIR"], "fix-delta.patch"), encoding="utf-8") as fh:
         assert_true("V = 2" in fh.read(), "recovered R2 dual fix-delta.patch captures 'V = 2'")

@@ -12,7 +12,7 @@ description: Empirical delivery workflow for Neon Main Controller (Step 0 repo-m
 - **Tracks**: **0** Read-only · **1** *(default)* Scoped fix · **2** Cross-module refactor, lock/auth/state/contract change, bare repo (+ [architecture-plan](./references/architecture-plan.md) & L3).
 - **Refs**: [principles](./references/principles.md) · [guardrails](./references/guardrails.md) · [circuit-breaker](./references/circuit-breaker.md) *(Controller)* · `references/local/*.md`.
 
-## 1. Core Rules & CLI (`python3 -B $SKILL_DIR/scripts/triad`, POSIX)
+## 1. Core Rules & CLI (`python3 -B $SKILL_DIR/scripts/triad`, POSIX/Win)
 
 1. **Neon P0/P1 Gate**: Code/fix directly (`research` scouts). Filter via **Source-Truth** + **ROI**; fix ONLY **Neon-confirmed P0/P1** (incl. core `[pre-existing]`; update `$ALLOWED_FILES_FILE`). Reject `minor`/`nit` with evidence.
 2. **CLI Gates** (`--ledger "$LEDGER_DIR"`, `--help`; 0 API): Scope, hygiene, `--e2e`/`--qa`, leaks & RO (`exit 3` taint -> HALT; `exit 4` hook -> rerun Step 2+3).
@@ -41,7 +41,7 @@ Code, L1/L2, **unit** (logic/errors/mocks) & **core E2E** (`CORE_NORMAL`, stable
 3. Run `triad verify-ro`.
 
 ### Step 4: Convergence, External QA, External Handoff & Breaker
-- **Neon Loop**: Real P0/P1 -> `circuit-breaker.md §1` -> `snapshot-pre-fix` -> fix -> **Step 2+3 (3-way)**. Auto-continue Class B to R5 (`--local-closing` R4–R5); **HALT** only on Class A, Class C, or R5 limit.
+- **Neon Loop**: Real P0/P1 -> `circuit-breaker.md §1` -> `snapshot-pre-fix` -> fix -> **Step 2+3 (3-way)**. Auto-continue Class B (`--local-closing`); **HALT** on Class A/C or 5-round checkpoints (R5/R10...).
 - **External QA**: Frozen `REVIEWED_TREE` (Step 1–2 tests as input; `TRIAD_QA_SKILL`). Run QA & record actual result (`verify --qa --record-only --name <l> --tree <SHA> --status <VERIFIED|NOT_VERIFIED|INCONCLUSIVE> --summary <s>`, RO `exit 3`, locks `qa_required`); bug -> record `NOT_VERIFIED` before editing -> `snapshot-pre-fix` -> fix -> Step 2+3 -> retest.
 - **External Handoff (Opus `xhigh`/Codex/GPT, no commit)**: Freeze (`VERIFIED`, 0 P0/P1, `verify-ro`). Pass **ONLY Goal+mode+workspace** (`HANDOFF_EXTERNAL_GOAL`). Return: `verify-ro` -> Neon veto -> `next-gpt-cycle` (`<=3`) -> fix -> Step 2+3.
 

@@ -1,7 +1,6 @@
 """Shared constants, path guards, atomic state.json persistence, and subprocess runners for triad CLI."""
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -9,6 +8,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+from .triad_compat import (
+    file_lock, find_bash, is_fs_root, is_link_or_reparse,
+    resolve_executable, strip_trailing_sep,
+)
 
 LIB_DIR = os.path.dirname(os.path.realpath(__file__))
 SCRIPT_DIR = os.path.dirname(LIB_DIR)
@@ -20,7 +24,6 @@ HYGIENE_PY = os.path.join(SCRIPT_DIR, "diff-hygiene.py")
 COMMIT_SH = os.path.join(SCRIPT_DIR, "commit-reviewed-tree.sh")
 SNAPSHOT_PY = os.path.join(LIB_DIR, "snapshot.py")
 
-DEFAULT_LEDGER_TSV = os.path.expanduser("~/.local/state/triad-delivery/delivery-ledger.tsv")
 LEDGER_HEADER = (
     "date\ttask\trepo\ttier\tcr_rounds\tcr_seats\tbreaker\t"
     "caught_blockers\trejected_ext_findings\tverify_status\tverify_artifact_type\t"
@@ -30,6 +33,7 @@ HARD_HYGIENE_TEST_SMELLS = {"skipped_test", "vacuous_trivial_assert"}
 HARD_HYGIENE_WEEDS = {"shortcut_missing_upgrade_when", "lint_suppression"}
 MAX_AUTO_ROUNDS = 3
 MAX_LOCAL_AUTO_ROUNDS = 5
+LOCAL_CHECKPOINT_STEP = 5
 REVIEW_EPHEMERAL_KEYS = (
     "ro_fp_before_file",
     "reviewed_tree",
@@ -75,11 +79,18 @@ def samefile_safe(a, b):
         return False
 
 
+def require_bash():
+    try:
+        return find_bash()
+    except RuntimeError as exc:
+        fail(str(exc))
+
+
 def path_inside(path, root):
     np = os.path.normcase(os.path.realpath(path))
     nr = os.path.normcase(os.path.realpath(root))
-    if nr == os.sep:
-        return np == os.sep or np.startswith(os.sep)
+    if is_fs_root(nr):
+        return np == nr or np.startswith(nr)
     if np == nr or np.startswith(nr + os.sep):
         return True
     if os.path.exists(nr):
@@ -99,7 +110,9 @@ def paths_overlap(a, b):
 
 
 def clean_git_env():
-    return {k: v for k, v in os.environ.items() if k not in GIT_DROP_ENV_KEYS}
+    env = {k: v for k, v in os.environ.items() if k not in GIT_DROP_ENV_KEYS}
+    env["TRIAD_PYTHON"] = sys.executable
+    return env
 
 
 def run_git(repo_dir, args, capture=True, quiet_stderr=False):
@@ -109,6 +122,8 @@ def run_git(repo_dir, args, capture=True, quiet_stderr=False):
         stdout=subprocess.PIPE if capture else sys.stderr,
         stderr=subprocess.DEVNULL if quiet_stderr else None,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=clean_git_env(),
     )
 
@@ -117,8 +132,8 @@ def resolve_ledger(arg_ledger):
     ledger = arg_ledger or os.environ.get("TRIAD_LEDGER", "")
     if not ledger:
         fail("missing --ledger <LEDGER_DIR> (or TRIAD_LEDGER env). Run 'scripts/triad init ...' first.")
-    ledger_norm = ledger.rstrip(os.sep) or os.sep
-    if os.path.islink(ledger_norm):
+    ledger_norm = strip_trailing_sep(ledger)
+    if is_link_or_reparse(ledger_norm):
         fail(f"ledger directory must not be a symlink: {ledger}")
     if not os.path.isdir(ledger_norm):
         fail(f"ledger directory not found: {ledger}")
@@ -127,13 +142,8 @@ def resolve_ledger(arg_ledger):
 
 @contextlib.contextmanager
 def ledger_lock(ledger_dir):
-    lock_path = os.path.join(ledger_dir, ".triad.lock")
-    with open(lock_path, "a+") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with file_lock(os.path.join(ledger_dir, ".triad.lock")):
+        yield
 
 
 def state_path(ledger_dir):
@@ -270,8 +280,23 @@ def make_round_key(batch, ext_round, rnd):
     return f"{batch}:{rnd}" if ext_round <= 1 else f"{batch}:g{ext_round}:{rnd}"
 
 
-def next_local_closing_round(rnd, cur_local, local_closing):
-    if MAX_AUTO_ROUNDS < rnd <= MAX_LOCAL_AUTO_ROUNDS and (local_closing or cur_local == rnd):
+def local_closing_limit(st):
+    return max(MAX_LOCAL_AUTO_ROUNDS, int(st.get("local_closing_limit", MAX_LOCAL_AUTO_ROUNDS) or MAX_LOCAL_AUTO_ROUNDS))
+
+
+def advance_local_closing(st, rnd, local_closing, allow_after):
+    limit = local_closing_limit(st)
+    if allow_after and rnd > limit:
+        limit = ((rnd - 1) // LOCAL_CHECKPOINT_STEP + 1) * LOCAL_CHECKPOINT_STEP
+    st["local_closing_limit"] = limit
+    if MAX_AUTO_ROUNDS < rnd <= limit and (local_closing or allow_after or st.get("local_closing_round", 0) == rnd):
+        st["local_closing_round"] = rnd
+    else:
+        st["local_closing_round"] = 0
+
+
+def next_local_closing_round(rnd, cur_local, local_closing, limit=MAX_LOCAL_AUTO_ROUNDS, allow_after=False):
+    if MAX_AUTO_ROUNDS < rnd <= limit and (local_closing or allow_after or cur_local == rnd):
         return rnd
     return 0
 
@@ -279,18 +304,22 @@ def next_local_closing_round(rnd, cur_local, local_closing):
 def check_round_breaker(rnd, last_prep, st, allow_after, local_closing):
     if rnd <= MAX_AUTO_ROUNDS or allow_after:
         return
+    limit = local_closing_limit(st)
     if local_closing or st.get("local_closing_round", 0) == rnd:
         if last_prep < MAX_AUTO_ROUNDS:
             fail(f"--local-closing requires at least {MAX_AUTO_ROUNDS} prepared rounds (last_prepared_round={last_prep}).")
-        if rnd <= MAX_LOCAL_AUTO_ROUNDS:
+        if rnd <= limit:
             return
+        next_lim = ((rnd - 1) // LOCAL_CHECKPOINT_STEP + 1) * LOCAL_CHECKPOINT_STEP
         fail(
-            f"R5 local circuit-breaker reached (round {rnd} > {MAX_LOCAL_AUTO_ROUNDS}). Halt and escalate to user; "
-            "pass --allow-after-breaker only after explicit approval, or reset via 'pre-build --round 1 --batch <tag>'."
+            f"R{limit} local circuit-breaker reached (round {rnd} > {limit}; checkpoint every {LOCAL_CHECKPOINT_STEP} rounds). "
+            f"Halt and remind user; pass --allow-after-breaker to unlock rounds {limit + 1}-{next_lim} "
+            f"(next checkpoint at R{next_lim}), or reset via 'pre-build --round 1 --batch <tag>'."
         )
     fail(
         f"R3 circuit-breaker reached (round {rnd} > {MAX_AUTO_ROUNDS}). Halt and escalate to user for Class A/C; "
-        "pass --local-closing (<=5, for Class B isolated fixes when architecture/goal is sound), --allow-after-breaker after explicit approval, "
+        f"pass --local-closing (<={limit}, checkpoints every {LOCAL_CHECKPOINT_STEP} rounds for Class B isolated fixes "
+        "when architecture/goal is sound), --allow-after-breaker after explicit approval, "
         "or reset via 'pre-build --round 1 --batch <tag>'."
     )
 
@@ -304,7 +333,9 @@ def make_isolated_temp_dir(prefix, worktree_dir, ledger_dir):
 
 
 def run_capture(cmd, env=None):
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None, text=True, env=env)
+    return subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=None, text=True, encoding="utf-8", errors="replace", env=env,
+    )
 
 
 def active_e2e_policy(st, tree_sha):
@@ -327,8 +358,8 @@ def resolve_e2e_policy(args, default="local_e2e"):
 
 def same_regular_files(path_a, path_b):
     for p in (path_a, path_b):
-        norm = (p or "").rstrip(os.sep) or os.sep
-        if not p or os.path.islink(norm) or not os.path.isfile(norm):
+        norm = strip_trailing_sep(p)
+        if not p or is_link_or_reparse(norm) or not os.path.isfile(norm):
             return False
     try:
         with open(path_a, "rb") as fa, open(path_b, "rb") as fb:
@@ -339,22 +370,22 @@ def same_regular_files(path_a, path_b):
 
 def check_frozen_ro_live(worktree_dir, ro_fp, capture=True):
     """Run live RO fingerprint verification; returns 0 on exact match, 3 on missing/invalid/drifted state."""
-    wt_norm = (worktree_dir or "").rstrip(os.sep) or os.sep
-    fp_norm = (ro_fp or "").rstrip(os.sep) or os.sep
-    if not worktree_dir or os.path.islink(wt_norm) or not os.path.isdir(wt_norm):
+    wt_norm = strip_trailing_sep(worktree_dir)
+    fp_norm = strip_trailing_sep(ro_fp)
+    if not worktree_dir or is_link_or_reparse(wt_norm) or not os.path.isdir(wt_norm):
         return 3
-    if not ro_fp or os.path.islink(fp_norm) or not os.path.isfile(fp_norm) or os.path.getsize(fp_norm) == 0:
+    if not ro_fp or is_link_or_reparse(fp_norm) or not os.path.isfile(fp_norm) or os.path.getsize(fp_norm) == 0:
         return 3
-    cmd = ["bash", LIFECYCLE_SH, "verify-ro", worktree_dir, ro_fp]
+    cmd = [require_bash(), LIFECYCLE_SH, "verify-ro", worktree_dir, ro_fp]
     res = run_capture(cmd, env=clean_git_env()) if capture else subprocess.run(cmd, env=clean_git_env())
     return norm_rc(res.returncode)
 
 
 def check_submodules_clean(worktree_dir):
-    wt_norm = (worktree_dir or "").rstrip(os.sep) or os.sep
-    if not worktree_dir or os.path.islink(wt_norm) or not os.path.isdir(wt_norm):
+    wt_norm = strip_trailing_sep(worktree_dir)
+    if not worktree_dir or is_link_or_reparse(wt_norm) or not os.path.isdir(wt_norm):
         return False
-    return run_capture(["bash", LIFECYCLE_SH, "check-submodules", worktree_dir], env=clean_git_env()).returncode == 0
+    return run_capture([require_bash(), LIFECYCLE_SH, "check-submodules", worktree_dir], env=clean_git_env()).returncode == 0
 
 
 def check_pre_freeze_tree_drift(worktree_dir, tree_pre):
@@ -392,8 +423,8 @@ def verify_pre_freeze_tree(worktree_dir, tree_pre):
 def check_candidate_live_consistent(st, tree_pre):
     """Verify live uncommitted worktree matches current candidate baseline (ro-fp, verified-fp, or tree_pre)."""
     wt = st.get("worktree_dir", "")
-    wt_norm = wt.rstrip(os.sep) or os.sep
-    if not tree_pre or not wt or os.path.islink(wt_norm) or not os.path.isdir(wt_norm):
+    wt_norm = strip_trailing_sep(wt)
+    if not tree_pre or not wt or is_link_or_reparse(wt_norm) or not os.path.isdir(wt_norm):
         return False
     ro_fp = st.get("ro_fp_before_file", "")
     if ro_fp or st.get("reviewed_tree") == tree_pre:
@@ -414,8 +445,8 @@ def enforce_frozen_ro(ledger_dir, st, mark_verified=False, capture=True, revoke_
         if revoke_any or not ro_fp or s.get("ro_fp_before_file") == ro_fp:
             s["ro_verified_tree"] = ""
 
-    fp_norm = (ro_fp or "").rstrip(os.sep) or os.sep
-    if not ro_fp or os.path.islink(fp_norm) or not os.path.isfile(fp_norm) or os.path.getsize(fp_norm) == 0:
+    fp_norm = strip_trailing_sep(ro_fp)
+    if not ro_fp or is_link_or_reparse(fp_norm) or not os.path.isfile(fp_norm) or os.path.getsize(fp_norm) == 0:
         mutate_state(ledger_dir, _revoke)
         fail(f"RO_FP_BEFORE_FILE missing or invalid: {ro_fp or '<unset>'}", code=3)
     rc = check_frozen_ro_live(st.get("worktree_dir", ""), ro_fp, capture=capture)

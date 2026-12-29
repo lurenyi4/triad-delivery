@@ -6,7 +6,9 @@
 # - Commits and re-verifies HEAD^{tree} == REVIEWED_TREE AFTER commit
 # - On pre-commit hook drift: verifies HEAD^ == PRE_COMMIT_HEAD, runs `git reset --soft "$PRE_COMMIT_HEAD"` and exits 4
 set -euo pipefail
-unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+export PYTHONUTF8=1
+[ -d /usr/bin ] && case ":$PATH:" in *:/usr/bin:*) ;; *) PATH="$PATH:/usr/bin" ;; esac
 safe_stderr() { (printf '%s\n' "$*" >&2) || true; }
 
 [ $# -eq 4 ] || {
@@ -30,6 +32,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SNAPSHOT_PY="$SCRIPT_DIR/lib/snapshot.py"
+PYTHON_BIN="${TRIAD_PYTHON:-}"; if [ -z "$PYTHON_BIN" ]; then for _p in python3 python; do "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info>=(3,9) else 1)' >/dev/null 2>&1 && { PYTHON_BIN="$_p"; break; }; done; PYTHON_BIN="${PYTHON_BIN:-python3}"; fi
 
 REAL_IDX="$(git -c core.hooksPath=/dev/null -C "$WT" rev-parse --path-format=absolute --git-path index)"
 IDX_BAK=""
@@ -46,7 +49,7 @@ restore_index_on_exit() {
   if [ "$ec" -ne 0 ] && [ "$COMMIT_DONE" -eq 0 ] && [ "$RESTORE_IDX_ON_FAIL" -eq 1 ]; then
     local cur_head cur_tree
     cur_head="$(git -c core.hooksPath=/dev/null -C "$WT" rev-parse --verify HEAD 2>/dev/null || true)"
-    cur_tree="$(python3 -B "$SNAPSHOT_PY" tree "$WT" 2>/dev/null || true)"
+    cur_tree="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" tree "$WT" 2>/dev/null || true)"
     if [ "$cur_head" = "$PRE_COMMIT_HEAD" ] && [ "$cur_tree" = "$REVIEWED_TREE" ]; then
       if [ "$HAD_IDX" -eq 1 ] && [ -n "$IDX_BAK" ] && [ -f "$IDX_BAK" ]; then
         cp -p "$IDX_BAK" "${REAL_IDX}.triad-restore.$$" 2>/dev/null \
@@ -61,11 +64,18 @@ restore_index_on_exit() {
 trap restore_index_on_exit EXIT
 
 # Clear hidden assume-unchanged / skip-worktree flags on existing tracked files before staging
-python3 - "$WT" <<'PY'
-import os, subprocess, sys
-wt = sys.argv[1]
+"$PYTHON_BIN" -B - "$SCRIPT_DIR/lib" "$WT" <<'PY'
+import importlib.util, os, subprocess, sys
+lib_dir, wt = sys.argv[1], sys.argv[2]
 drop = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
 env = {k: v for k, v in os.environ.items() if k not in drop}
+if os.name == "nt":
+    cs = importlib.util.spec_from_file_location("_tc", os.path.join(lib_dir, "triad_compat.py"))
+    tc = importlib.util.module_from_spec(cs); cs.loader.exec_module(tc)
+    juncs = tc.find_active_junctions(wt, env=env)
+    if juncs:
+        sys.stderr.write(f"ERROR: refusing to stage worktree containing NTFS junction(s): {', '.join(juncs)}\n")
+        sys.exit(2)
 env["GIT_LITERAL_PATHSPECS"] = "1"
 def rg(args, inp=None):
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", wt] + args, env=env, input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
@@ -96,10 +106,10 @@ if [ "$STAGED_TREE" != "$REVIEWED_TREE" ]; then
   exit 2
 fi
 
-git -C "$WT" commit -m "$COMMIT_MSG" >&2
+printf '%s\n' "$COMMIT_MSG" | git -C "$WT" commit -F - >&2
 
 COMMITTED_TREE="$(git -C "$WT" rev-parse 'HEAD^{tree}')"
-POST_WT_TREE="$(python3 -B "$SNAPSHOT_PY" tree "$WT")"
+POST_WT_TREE="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" tree "$WT")"
 if [ "$COMMITTED_TREE" != "$REVIEWED_TREE" ] || [ "$POST_WT_TREE" != "$REVIEWED_TREE" ]; then
   RESTORE_IDX_ON_FAIL=0
   safe_stderr "WARN: post-commit HEAD^{tree} ($COMMITTED_TREE) or worktree ($POST_WT_TREE) != REVIEWED_TREE ($REVIEWED_TREE) (likely pre-commit hook mutation)"

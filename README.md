@@ -1,8 +1,8 @@
 # triad-delivery
 
-Empirical multi-model delivery skill for outer Antigravity `Gemini 4 Neon` Main Controller sessions (direct coding + thin local POSIX `scripts/triad` state CLI + empirical `verify` receipts + deterministic `diff-hygiene.py` + AI-Ready neutral workspace + `greenfield`/`brownfield` repo-mode Ontology & single-pass Opus `xhigh`/Codex direction brainstorm + zero-anchor external code review).
+Empirical multi-model delivery skill for outer Antigravity `Gemini 4 Neon` Main Controller sessions (direct coding + thin local cross-platform `scripts/triad` state CLI + empirical `verify` receipts + deterministic `diff-hygiene.py` + AI-Ready neutral workspace + `greenfield`/`brownfield` repo-mode Ontology & single-pass Opus `xhigh`/Codex direction brainstorm + zero-anchor external code review).
 
-- **Runtime Prerequisite**: `scripts/triad` and its shell helpers require a POSIX environment (`/bin/bash` + Python `fcntl`). Pure-Python modules (`scripts/lib/handoffs.py`, `scripts/diff-hygiene.py`, and `tests/test_v31_goal_first.py --unit-only`) also run natively on Windows.
+- **Runtime Prerequisite**: Requires Python 3.9+ and Bash (native `/bin/bash` on macOS/Linux, or Git for Windows `bash.exe` auto-discovered on Windows; override via `TRIAD_BASH`). Pure-Python modules (`scripts/lib/handoffs.py`, `scripts/diff-hygiene.py`, and `tests/test_v31_goal_first.py --unit-only`) also run without Bash.
 - **Core Workflow**: [SKILL.md](./SKILL.md)
 - **Thin Local Stateful CLI (0 model/API calls)**: [scripts/triad](./scripts/triad) (`scripts/triad --help`, or `python3 -B scripts/triad --help` if executable bits were stripped on copy/ZIP install)
 - **Engineering References**:

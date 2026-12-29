@@ -322,8 +322,9 @@ def analyze(wt, base_sha, max_lines, scan_workspace_nav=False, ledger_dir=""):
 
 
 def main():
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description="Read-only Step 2 diff hygiene scanner.")
     p.add_argument("worktree")
     p.add_argument("base_sha")

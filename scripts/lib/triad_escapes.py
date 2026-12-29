@@ -1,11 +1,11 @@
 """Revert auditing against target git repository history for external delivery-ledger.tsv."""
 
-import fcntl
 import json
 import os
 import re
 import tempfile
 
+from .triad_compat import file_lock, strip_trailing_sep
 from .triad_ledger import _ledger_paths, _read_ledger_rows_or_fail
 from .triad_state import SKILL_DIR, fail, path_inside, run_git
 
@@ -25,7 +25,7 @@ def cmd_audit_escapes(args):
     if chk.returncode != 0:
         fail(f"not a git repository: {repo_dir}")
 
-    repo_name = args.repo or os.path.basename(repo_dir.rstrip(os.sep))
+    repo_name = args.repo or os.path.basename(strip_trailing_sep(repo_dir))
     raw_lf, ledger_file = _ledger_paths(args.ledger_file)
     if args.update and path_inside(ledger_file, SKILL_DIR):
         fail(f"refusing to modify ledger inside skill directory ({SKILL_DIR})")
@@ -83,47 +83,43 @@ def cmd_audit_escapes(args):
         lock_file = os.path.join(os.path.dirname(ledger_file), ".delivery-ledger.lock")
         repo_b = repo_name.encode("utf-8")
         reverted_b = {s.encode("utf-8") for s in reverted_raw}
-        with open(lock_file, "a+") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            try:
-                orig_mode = os.stat(ledger_file).st_mode & 0o777
-                with open(ledger_file, "rb") as fh:
-                    all_lines = fh.readlines()
-                out_lines = []
-                if all_lines:
-                    h_body, _ = _split_eol(all_lines[0])
-                    h_cols = [c.strip() for c in h_body.split(b"\t")]
-                    try:
-                        repo_i, esc_i, sha_i = h_cols.index(b"repo"), h_cols.index(b"escaped_or_reverted"), h_cols.index(b"commit_sha")
-                    except ValueError:
-                        fail(f"ledger TSV header missing required columns for --update: {ledger_file}")
-                    need_cols = max(repo_i, esc_i, sha_i) + 1
-                    out_lines.append(all_lines[0])
-                    for raw_ln in all_lines[1:]:
-                        body, eol = _split_eol(raw_ln)
-                        cols = body.split(b"\t")
-                        if len(cols) >= need_cols and cols[repo_i].strip() == repo_b and cols[sha_i].strip() in reverted_b and cols[esc_i].strip() != b"yes":
-                            cols[esc_i] = b"yes"
-                            updated_rows += 1
-                            raw_ln = b"\t".join(cols) + eol
-                        out_lines.append(raw_ln)
-                if updated_rows > 0:
-                    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(ledger_file), prefix=".ledger.", suffix=".tmp")
-                    try:
-                        with os.fdopen(fd, "wb") as fh:
-                            fh.writelines(out_lines)
-                            fh.flush()
-                            os.fsync(fh.fileno())
-                        os.chmod(tmp, orig_mode)
-                        os.replace(tmp, ledger_file)
-                    finally:
-                        if os.path.exists(tmp):
-                            try:
-                                os.unlink(tmp)
-                            except OSError:
-                                pass
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        with file_lock(lock_file):
+            orig_mode = os.stat(ledger_file).st_mode & 0o777
+            with open(ledger_file, "rb") as fh:
+                all_lines = fh.readlines()
+            out_lines = []
+            if all_lines:
+                h_body, _ = _split_eol(all_lines[0])
+                h_cols = [c.strip() for c in h_body.split(b"\t")]
+                try:
+                    repo_i, esc_i, sha_i = h_cols.index(b"repo"), h_cols.index(b"escaped_or_reverted"), h_cols.index(b"commit_sha")
+                except ValueError:
+                    fail(f"ledger TSV header missing required columns for --update: {ledger_file}")
+                need_cols = max(repo_i, esc_i, sha_i) + 1
+                out_lines.append(all_lines[0])
+                for raw_ln in all_lines[1:]:
+                    body, eol = _split_eol(raw_ln)
+                    cols = body.split(b"\t")
+                    if len(cols) >= need_cols and cols[repo_i].strip() == repo_b and cols[sha_i].strip() in reverted_b and cols[esc_i].strip() != b"yes":
+                        cols[esc_i] = b"yes"
+                        updated_rows += 1
+                        raw_ln = b"\t".join(cols) + eol
+                    out_lines.append(raw_ln)
+            if updated_rows > 0:
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(ledger_file), prefix=".ledger.", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.writelines(out_lines)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.chmod(tmp, orig_mode)
+                    os.replace(tmp, ledger_file)
+                finally:
+                    if os.path.exists(tmp):
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
 
     payload = {
         "REPO": repo_name, "LEDGER_FILE": ledger_file,
