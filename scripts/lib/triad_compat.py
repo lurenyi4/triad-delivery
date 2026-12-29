@@ -15,13 +15,11 @@ IS_WIN = os.name == "nt"
 
 
 def configure_utf8_stdio(errors="replace"):
-    """Force UTF-8 stdout/stderr encoding on Windows pipes when PYTHONUTF8 is unset."""
-    if not IS_WIN:
-        return
-    for stream in (sys.stdout, sys.stderr):
+    """Force UTF-8 + LF stdout/stderr on Windows pipes when PYTHONUTF8 is unset."""
+    for stream in (sys.stdout, sys.stderr) if IS_WIN else ():
         if hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8", errors=errors)
+                stream.reconfigure(encoding="utf-8", errors=errors, newline="\n")
             except Exception:
                 pass
 
@@ -29,9 +27,9 @@ def configure_utf8_stdio(errors="replace"):
 _WIN_EXEC_EXTS = frozenset({".com", ".exe", ".bat", ".cmd"})
 
 
-def _match_pathext(base_path, pathext, pe_lower):
+def _match_pathext(base_path, pathext):
     _, ext = os.path.splitext(base_path)
-    if ext and ext.lower() in pe_lower:
+    if ext and ext.lower() in _WIN_EXEC_EXTS:
         return base_path if os.path.isfile(base_path) else ""
     for pe in pathext:
         if os.path.isfile(base_path + pe):
@@ -39,51 +37,74 @@ def _match_pathext(base_path, pathext, pe_lower):
     return ""
 
 
+def _env_ci_get(env, key, default=""):
+    kl, val = key.lower(), default
+    for k, v in env.items():
+        if k.lower() == kl:
+            val = v
+    return val
+
+
+def _is_win_abs(path):
+    drv, tail = os.path.splitdrive(path)
+    return bool(drv) and (tail.startswith(("/", "\\")) or len(drv) > 2)
+
+
+def _is_win_unqualified(path):
+    drv, tail = os.path.splitdrive(path)
+    return (len(drv) == 2 and not tail.startswith(("/", "\\"))) or (not drv and tail.startswith(("/", "\\")))
+
+
 def resolve_executable(cmd0, env=None, cwd=None):
-    """Resolve CreateProcessW-executable commands via PATHEXT on Windows (.com/.exe/.bat/.cmd)."""
+    """Resolve CreateProcessW-executable commands via PATHEXT on Windows (.com/.exe/.bat/.cmd); fail closed if missing."""
     if not IS_WIN or not cmd0:
         return cmd0
     cur_env = os.environ if env is None else env
-    raw_pe = cur_env.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
-    pathext = [e.strip() for e in raw_pe.split(os.pathsep) if e.strip().lower() in _WIN_EXEC_EXTS]
-    pe_lower = {e.lower() for e in pathext}
+    raw_pe = _env_ci_get(cur_env, "PATHEXT", "") or ".COM;.EXE;.BAT;.CMD"
+    pathext = [e.strip() for e in raw_pe.split(os.pathsep) if e.strip().lower() in _WIN_EXEC_EXTS] or [".COM", ".EXE", ".BAT", ".CMD"]
+    if _is_win_unqualified(cmd0):
+        raise FileNotFoundError(errno.ENOENT, f"unqualified drive/root-relative executable path forbidden: {cmd0}", cmd0)
     if any(sep in cmd0 for sep in ("/", "\\")):
-        target = os.path.normpath(cmd0 if os.path.isabs(cmd0) else (os.path.join(cwd, cmd0) if cwd else cmd0))
-        return _match_pathext(target, pathext, pe_lower) or cmd0
-    dirs = ([os.path.abspath(cwd)] if cwd else []) + [
-        d.strip().strip('"') for d in cur_env.get("PATH", "").split(os.pathsep) if d.strip().strip('"')
-    ]
+        target = os.path.abspath(cmd0 if _is_win_abs(cmd0) else (os.path.join(cwd, cmd0) if cwd else cmd0))
+        hit = _match_pathext(target, pathext)
+        if hit:
+            return hit
+        raise FileNotFoundError(errno.ENOENT, f"executable not found: {target}", target)
+    dirs = [os.path.abspath(cwd)] if cwd else []
+    for raw_d in _env_ci_get(cur_env, "PATH", "").split(os.pathsep):
+        d = raw_d.strip().strip('"')
+        if not d or _is_win_unqualified(d):
+            continue
+        dirs.append(os.path.abspath(d if _is_win_abs(d) else (os.path.join(cwd, d) if cwd else d)))
     for pdir in dirs:
-        hit = _match_pathext(os.path.join(pdir, cmd0), pathext, pe_lower)
+        hit = _match_pathext(os.path.join(pdir, cmd0), pathext)
         if hit:
             return os.path.abspath(hit)
-    return cmd0
+    raise FileNotFoundError(errno.ENOENT, f"executable not found in worktree or PATH: {cmd0}", cmd0)
 
 
-def is_dir_link(path):
-    """Return True if path is a directory symlink or Windows NTFS junction (excludes dangling file symlinks)."""
-    if not path:
+_WIN_BATCH_META = frozenset('&|<>^%!"\r\n\x00')
+
+
+def prepare_verify_cmd(cmd_tokens, env=None, cwd=None):
+    """Resolve executable and reject cmd.exe shell metacharacters for Windows .bat/.cmd wrappers."""
+    exe = resolve_executable(cmd_tokens[0], env, cwd=cwd)
+    if IS_WIN and os.path.splitext(exe)[1].lower() in (".bat", ".cmd"):
+        for arg in (exe, *cmd_tokens[1:]):
+            if any(ch in _WIN_BATCH_META for ch in arg):
+                raise OSError(errno.EINVAL, f"unsafe cmd.exe metacharacter in batch wrapper invocation ({os.path.basename(exe)}): {arg!r}; invoke underlying executable directly")
+    return [exe, *cmd_tokens[1:]]
+
+
+def _link_probe_paths(path):
+    raw = strip_trailing_sep(os.fsdecode(path) if isinstance(path, bytes) else path)
+    abs_p = strip_trailing_sep(os.path.abspath(raw)) if raw else ""
+    return (raw,) if (not abs_p or abs_p == raw) else (raw, abs_p)
+
+
+def _is_raw_junction(norm):
+    if not IS_WIN or not norm:
         return False
-    p_str = os.fsdecode(path) if isinstance(path, bytes) else path
-    norm = strip_trailing_sep(p_str)
-    if is_ntfs_junction(norm):
-        return True
-    if not os.path.islink(norm):
-        return False
-    if IS_WIN:
-        try:
-            return bool(getattr(os.lstat(norm), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10))
-        except OSError:
-            return os.path.isdir(norm)
-    return os.path.isdir(norm)
-
-
-def is_ntfs_junction(path):
-    """Return True strictly for Windows NTFS directory junctions (IO_REPARSE_TAG_MOUNT_POINT)."""
-    if not IS_WIN or not path:
-        return False
-    p_str = os.fsdecode(path) if isinstance(path, bytes) else path
-    norm = strip_trailing_sep(p_str)
     if hasattr(os.path, "isjunction"):
         return os.path.isjunction(norm)
     try:
@@ -92,10 +113,29 @@ def is_ntfs_junction(path):
         return False
 
 
+def is_dir_link(path):
+    """Return True if path is a directory symlink or Windows NTFS junction (excludes dangling file symlinks)."""
+    if not path:
+        return False
+    if is_ntfs_junction(path):
+        return True
+    for norm in _link_probe_paths(path):
+        if os.path.islink(norm):
+            try:
+                return bool(getattr(os.lstat(norm), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)) if IS_WIN else os.path.isdir(norm)
+            except OSError:
+                return os.path.isdir(norm)
+    return False
+
+
+def is_ntfs_junction(path):
+    """Return True strictly for Windows NTFS directory junctions (IO_REPARSE_TAG_MOUNT_POINT)."""
+    return bool(IS_WIN and path) and any(_is_raw_junction(p) for p in _link_probe_paths(path))
+
+
 _PATHSPEC_MAGIC_ENV = frozenset({
     "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 })
 
 
@@ -134,15 +174,16 @@ def find_active_junctions(wt, env=None, include_ignored=False):
         for cur in frontier:
             try:
                 entries = sorted(os.scandir(cur), key=lambda e: e.name)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise RuntimeError(f"failed to scan directory for NTFS junctions ({cur}): {exc}") from exc
             for entry in entries:
-                if entry.name.lower() == ".git":
-                    continue
                 rel = os.path.relpath(entry.path, wt).replace("\\", "/")
                 if is_ntfs_junction(entry.path):
                     juncs.append(rel)
-                elif not entry.is_symlink() and entry.is_dir(follow_symlinks=False) and (include_ignored or not os.path.lexists(os.path.join(entry.path, ".git"))):
+                    continue
+                if not include_ignored and entry.name.lower() == ".git":
+                    continue
+                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False) and (include_ignored or not os.path.lexists(os.path.join(entry.path, ".git"))):
                     dirs.append((rel, entry.path))
         if include_ignored:
             found.extend(juncs)
@@ -169,14 +210,11 @@ def strip_trailing_sep(path):
     """Strip trailing separators while preserving filesystem roots ('/', 'C:\\', '\\\\server\\share\\')."""
     if not path:
         return ""
-    if IS_WIN:
-        norm = path.replace("/", "\\")
-        drive, tail = os.path.splitdrive(norm)
-        if not tail:
-            return drive or "\\"
-        stripped = tail.rstrip("\\")
-        return ((drive + "\\") if drive else "\\") if not stripped else (drive + stripped)
-    return path.rstrip("/") or "/"
+    if not IS_WIN:
+        return path.rstrip("/") or "/"
+    drive, tail = os.path.splitdrive(path.replace("/", "\\"))
+    stripped = tail.rstrip("\\")
+    return (drive or "\\") if not tail else (((drive + "\\") if drive else "\\") if not stripped else (drive + stripped))
 
 
 def is_fs_root(path):
@@ -184,39 +222,32 @@ def is_fs_root(path):
     if not path:
         return False
     s = strip_trailing_sep(path)
-    return os.path.isabs(s) and os.path.dirname(s) == s
+    if not IS_WIN:
+        return s == "/"
+    drv, tail = os.path.splitdrive(s)
+    return tail == "\\" or (len(drv) > 2 and not tail)
 
 
 def is_link_or_reparse(path):
     """Return True for symlinks on POSIX/Windows and NTFS directory junctions on Windows."""
-    if not path:
-        return False
-    norm = strip_trailing_sep(os.fsdecode(path) if isinstance(path, bytes) else path)
-    return os.path.islink(norm) or is_ntfs_junction(norm)
+    return bool(path) and any(os.path.islink(p) or _is_raw_junction(p) for p in _link_probe_paths(path))
 
 
 def resolve_home_dir():
     """Resolve user home directory, honoring explicit HOME overrides on Windows (Git Bash & tests)."""
-    if IS_WIN:
-        env_home = (os.environ.get("HOME") or "").strip()
-        if env_home:
-            return env_home
-    return os.path.expanduser("~")
+    env_home = (os.environ.get("HOME") or "").strip() if IS_WIN else ""
+    return env_home or os.path.expanduser("~")
 
 
 def expand_user_path(path):
     """Expand leading '~' using resolve_home_dir() semantics with normalized separators across POSIX and Windows."""
-    if not path:
-        return path
-    if path == "~":
-        return resolve_home_dir()
+    if not path or path == "~":
+        return resolve_home_dir() if path == "~" else path
     if path.startswith("~/") or (IS_WIN and path.startswith("~\\")):
         home = resolve_home_dir()
         if home and home != "~":
             rest = path[2:].lstrip("/\\" if IS_WIN else "/")
-            if IS_WIN:
-                rest = rest.replace("/", os.sep)
-            return os.path.join(home, rest) if rest else home
+            return os.path.join(home, rest.replace("/", os.sep) if IS_WIN else rest) if rest else home
     return os.path.expanduser(path)
 
 
@@ -273,13 +304,9 @@ def find_bash():
     git_exe = shutil.which("git")
     if git_exe:
         p1 = os.path.dirname(os.path.realpath(git_exe))
-        p2, p3 = os.path.dirname(p1), os.path.dirname(os.path.dirname(p1))
-        roots_to_probe.extend((p2, p3, p1))
-    for env_k in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
-        if os.environ.get(env_k):
-            roots_to_probe.append(os.path.join(os.environ[env_k], "Git"))
-    if os.environ.get("LOCALAPPDATA"):
-        roots_to_probe.append(os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Git"))
+        roots_to_probe.extend((os.path.dirname(p1), os.path.dirname(os.path.dirname(p1)), p1))
+    roots_to_probe.extend(os.path.join(os.environ[k], "Git") for k in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)") if os.environ.get(k))
+    roots_to_probe.extend([os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Git")] if os.environ.get("LOCALAPPDATA") else [])
     for root in roots_to_probe:
         for rel_b in (("bin", "bash.exe"), ("usr", "bin", "bash.exe")):
             cand = os.path.join(root, *rel_b)
@@ -302,9 +329,7 @@ def platform_forbidden_roots():
         for env_k in ("SystemRoot", "WINDIR", "ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "USERPROFILE", "PUBLIC", "APPDATA", "LOCALAPPDATA"):
             val = (os.environ.get(env_k) or "").strip()
             if val:
-                roots.add(val)
-                if os.path.exists(val):
-                    roots.add(os.path.realpath(val))
+                roots.update({val, os.path.realpath(val)} if os.path.exists(val) else {val})
     else:
         roots.update({os.path.realpath("/tmp"), "/tmp", "/private/tmp", "/var", "/private/var", "/private", "/Users", "/home", "/etc", "/usr", "/System"})
     return roots
@@ -312,10 +337,7 @@ def platform_forbidden_roots():
 
 def platform_temp_parents(ledger_dir):
     """Return allowed parent directories for cleanup of recorded temporary artifacts."""
-    parents = [os.path.realpath(tempfile.gettempdir()), ledger_dir]
-    if not IS_WIN:
-        parents.insert(0, os.path.realpath("/tmp"))
-    return parents
+    return ([os.path.realpath("/tmp")] if not IS_WIN else []) + [os.path.realpath(tempfile.gettempdir()), ledger_dir]
 
 
 def has_trailing_sep(path):
@@ -345,22 +367,18 @@ def check_parent_components_are_dirs(path):
 
 
 def kill_process_group_or_proc(proc, grace=3.0):
-    """Terminate child process group on POSIX (os.killpg) or process tree on Windows."""
+    """Terminate child process group on POSIX (os.killpg) or process tree on Windows (taskkill /F /T)."""
     if not hasattr(os, "killpg"):
         killed = False
+        tk = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe")
+        tk_bin = tk if os.path.isfile(tk) else "taskkill"
         try:
-            res = subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-            )
-            killed = res.returncode == 0
+            killed = subprocess.run([tk_bin, "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
         except Exception:
             killed = False
         if not killed and proc.poll() is None:
             try:
-                proc.terminate()
-                proc.wait(timeout=grace)
-                return
+                proc.terminate(); proc.wait(timeout=grace); return
             except subprocess.TimeoutExpired:
                 try:
                     proc.kill()
@@ -377,8 +395,7 @@ def kill_process_group_or_proc(proc, grace=3.0):
     try:
         os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
-        proc.poll()
-        return
+        proc.poll(); return
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
         proc.poll()
@@ -411,37 +428,36 @@ def append_rollback_entry(rb_path, entry):
     """Append a NUL-terminated rollback record, rolling back immediately if log write fails."""
     try:
         with open(rb_path, "ab") as fh:
-            fh.write(entry.encode("utf-8", "surrogateescape") + b"\x00")
-            fh.flush()
+            fh.write(entry.encode("utf-8", "surrogateescape") + b"\x00"); fh.flush()
     except OSError as exc:
         kind, _, path = entry.partition(":")
         try:
-            if kind == "F":
-                os.unlink(path)
-            elif kind == "D":
-                os.rmdir(path)
+            (os.unlink if kind == "F" else os.rmdir)(path) if kind in ("F", "D") else None
         except OSError:
             pass
         raise RuntimeError(f"failed to append rollback log ({rb_path}): {exc}") from exc
+
+
+def _mk_win_dir_chain(base_dir, rel_parts, label, append_rb, err):
+    cur = base_dir
+    for part in rel_parts:
+        nxt = os.path.join(cur, part)
+        try:
+            os.mkdir(nxt); append_rb("D:" + nxt)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            err(f"failed to prepare {label} ({nxt}): {exc}")
+        if is_link_or_reparse(nxt) or not os.path.isdir(nxt):
+            err(f"{label} component is not a real directory (symlink/junction or inaccessible): {nxt}")
+        cur = nxt
 
 
 def init_ledger_dirs_win(ws_real, lroot_real, ledger_name, wt_real, parts, append_rb, err):
     """Windows Phase 2 ledger/worktree-parent initializer with reparse-link & inode overlap checks."""
     if is_link_or_reparse(ws_real) or not os.path.isdir(ws_real):
         err(f"workspace root is not a real directory: {ws_real}")
-    cur_path = ws_real
-    for part in parts:
-        next_path = os.path.join(cur_path, part)
-        try:
-            os.mkdir(next_path)
-            append_rb("D:" + next_path)
-        except FileExistsError:
-            pass
-        except OSError as exc:
-            err(f"failed to create LEDGER_ROOT component {next_path}: {exc}")
-        if is_link_or_reparse(next_path) or not os.path.isdir(next_path):
-            err(f"LEDGER_ROOT component is not a real directory (symlink/junction or inaccessible): {next_path}")
-        cur_path = next_path
+    _mk_win_dir_chain(ws_real, parts, "LEDGER_ROOT", append_rb, err)
     if os.path.lexists(wt_real):
         err(f"worktree_dir already exists or collides with LEDGER_ROOT path on this filesystem: {wt_real}")
     walk = wt_real
@@ -468,12 +484,10 @@ def init_ledger_dirs_win(ws_real, lroot_real, ledger_name, wt_real, parts, appen
         err(f"LEDGER_DIR is not a real directory: {ledger_dir}")
     try:
         plan_dir = os.path.join(ledger_dir, "plan")
-        os.mkdir(plan_dir)
-        append_rb("D:" + plan_dir)
+        os.mkdir(plan_dir); append_rb("D:" + plan_dir)
         af_path = os.path.join(ledger_dir, "allowed-files.txt")
         af_fd = os.open(af_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.close(af_fd)
-        append_rb("F:" + af_path)
+        os.close(af_fd); append_rb("F:" + af_path)
     except OSError as exc:
         err(f"failed to initialize LEDGER_DIR structure ({ledger_dir}): {exc}")
     wt_parent = os.path.dirname(wt_real)
@@ -481,16 +495,4 @@ def init_ledger_dirs_win(ws_real, lroot_real, ledger_name, wt_real, parts, appen
     if rel_wtp != ".":
         if rel_wtp == ".." or rel_wtp.startswith(".." + os.sep):
             err(f"worktree_dir parent ({wt_parent}) escaped workspace root ({ws_real})")
-        wp_cur = ws_real
-        for part in rel_wtp.split(os.sep):
-            wp_next = os.path.join(wp_cur, part)
-            try:
-                os.mkdir(wp_next)
-                append_rb("D:" + wp_next)
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                err(f"failed to prepare worktree_dir parent ({wt_parent}): {exc}")
-            if is_link_or_reparse(wp_next) or not os.path.isdir(wp_next):
-                err(f"worktree_dir parent component is not a real directory: {wp_next}")
-            wp_cur = wp_next
+        _mk_win_dir_chain(ws_real, rel_wtp.split(os.sep), "worktree_dir parent", append_rb, err)

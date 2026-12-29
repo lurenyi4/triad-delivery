@@ -22,7 +22,7 @@ description: Empirical delivery workflow for Neon Main Controller (Step 0 repo-m
 
 ### Step 0: Ground, Repo-Mode, Brainstorm & Hard Pause
 1. **Ground**: Read source/tests/configs/`git log`/`blame`; repro bugs first (unreproducible -> stop).
-2. **Repo-Mode, Direction & STOP**: Ask `greenfield` (new) vs `brownfield` (prod). Track 2: optional **single-pass** RO Opus `xhigh`+Codex (`prepare-brainstorm --repo "$REPO_DIR" --repo-mode <mode> [--goal "<t>"]`, zero-anchor) -> Neon synthesizes direction once (no plan loop). Restate in Simplified Chinese: baseline, repo mode, flows, unit/E2E, External QA, Out of Scope, neutral options (no pre-select). **Wait.**
+2. **Repo-Mode, Direction & STOP**: Ask `greenfield` (new) vs `brownfield` (prod). Track 2: optional **single-pass** RO Opus `xhigh`+Codex (`prepare-brainstorm --repo "$REPO_DIR" --repo-mode <mode> [--goal "<t>"]`, zero-anchor) -> Neon synthesizes once (no plan loop). Restate in ZH: baseline, repo mode, flows, unit/E2E, External QA, Out of Scope, neutral options (no pre-select). **Wait.**
 3. **Init**: `triad init "$REPO_DIR" "$TASK_SLUG" [--repo-mode greenfield|brownfield] [--goal "<t>"] [--tier ...] [--branch ...]` (`QA_SKILL`), `verify --repro`, fill `$ALLOWED_FILES_FILE`.
 
 ### Step 1: Code, AI-Ready Workspace & Tests ([guardrails.md §2–3](./references/guardrails.md))
@@ -42,8 +42,8 @@ Code, L1/L2, **unit** (logic/errors/mocks) & **core E2E** (`CORE_NORMAL`, stable
 
 ### Step 4: Convergence, External QA, External Handoff & Breaker
 - **Neon Loop**: Real P0/P1 -> `circuit-breaker.md §1` -> `snapshot-pre-fix` -> fix -> **Step 2+3 (3-way)**. Auto-continue Class B (`--local-closing`); **HALT** on Class A/C or 5-round checkpoints (R5/R10...).
-- **External QA**: Frozen `REVIEWED_TREE` (Step 1–2 tests as input; `TRIAD_QA_SKILL`). Run QA & record actual result (`verify --qa --record-only --name <l> --tree <SHA> --status <VERIFIED|NOT_VERIFIED|INCONCLUSIVE> --summary <s>`, RO `exit 3`, locks `qa_required`); bug -> record `NOT_VERIFIED` before editing -> `snapshot-pre-fix` -> fix -> Step 2+3 -> retest.
-- **External Handoff (Opus `xhigh`/Codex/GPT, no commit)**: Freeze (`VERIFIED`, 0 P0/P1, `verify-ro`). Pass **ONLY Goal+mode+workspace** (`HANDOFF_EXTERNAL_GOAL`). Return: `verify-ro` -> Neon veto -> `next-gpt-cycle` (`<=3`) -> fix -> Step 2+3.
+- **External QA**: Frozen `REVIEWED_TREE` (Step 1–2 tests as input; `TRIAD_QA_SKILL`). Run & record (`verify --qa --record-only --name <l> --tree <SHA> --status <VERIFIED|NOT_VERIFIED|INCONCLUSIVE> --summary <s>`, RO `exit 3`, locks `qa_required`); bug -> `NOT_VERIFIED` before edit -> `snapshot-pre-fix` -> fix -> Step 2+3 -> retest.
+- **External Handoff (Opus `xhigh`/Codex/GPT, no commit)**: Freeze (`VERIFIED`, 0 P0/P1, `verify-ro`). Confirm before `commit` if unrun (Step 0 skip != waiver). Pass ONLY Goal+mode+workspace (`HANDOFF_EXTERNAL_GOAL`). Return: `verify-ro` -> Neon veto -> `next-gpt-cycle` (`<=3`) -> fix -> Step 2+3.
 
 ### Step 5: `/correct`, Closeout & Final Report
 1. **`/correct`**: `>=2x` defect or violated prose -> L1/L2 + delete prose ([guardrails.md §5](./references/guardrails.md)); yield QA externally.

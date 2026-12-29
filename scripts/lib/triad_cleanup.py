@@ -62,6 +62,9 @@ def cmd_commit(args):
         qa_required=bool(st.get("qa_required", False)),
     )
 
+    if not (args.message or "").strip():
+        fail("commit message must be non-empty")
+
     if args.dry_run:
         emit_kv_or_json({
             "DRY_RUN": True,
@@ -73,8 +76,9 @@ def cmd_commit(args):
         return
 
     res = run_capture(
-        [require_bash(), COMMIT_SH, st["worktree_dir"], st["worktree_base_sha"], reviewed_tree, args.message],
+        [require_bash(), COMMIT_SH, "--msg-stdin", st["worktree_dir"], st["worktree_base_sha"], reviewed_tree],
         env=clean_git_env(),
+        input_text=args.message,
     )
     if res.stdout:
         sys.stderr.write(res.stdout)
@@ -211,7 +215,10 @@ def cmd_cleanup(args):
             need_branch_update = True
 
     if wt_exists and not args.keep_worktree:
-        wt_juncs = find_active_junctions(wt, include_ignored=True)
+        try:
+            wt_juncs = find_active_junctions(wt, include_ignored=True)
+        except RuntimeError as exc:
+            fail(str(exc))
         if wt_juncs:
             fail(
                 f"refusing to remove worktree containing Windows NTFS junction(s) ({', '.join(wt_juncs)}); "
@@ -293,7 +300,10 @@ def cmd_cleanup(args):
     remove_dirs.sort(key=lambda d: len(d), reverse=True)
     all_remove_dirs = [d for d in remove_dirs if d != ledger_dir] + [ledger_dir]
     for d in all_remove_dirs:
-        d_juncs = find_active_junctions(d, include_ignored=True)
+        try:
+            d_juncs = find_active_junctions(d, include_ignored=True)
+        except RuntimeError as exc:
+            fail(str(exc))
         if d_juncs:
             fail(f"refusing to remove directory containing Windows NTFS junction(s) ({d}: {', '.join(d_juncs)})")
 

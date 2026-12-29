@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -14,13 +15,14 @@ from .triad_receipts import (
     save_receipts, validate_persistent_artifact,
 )
 from .triad_state import (
-    BUILD_AND_REVIEW_EPHEMERAL_KEYS, HARD_HYGIENE_TEST_SMELLS, HARD_HYGIENE_WEEDS,
-    HYGIENE_PY, LIFECYCLE_SH, MAX_LOCAL_AUTO_ROUNDS, REVIEW_EPHEMERAL_KEYS, SNAPSHOT_PY, active_e2e_policy,
-    advance_local_closing, allocate_post_build_paths, check_frozen_ro_live, check_pre_freeze_tree_drift,
-    check_round_breaker, clean_git_env, cycle_prefix, emit_kv_or_json, enforce_frozen_ro, fail, ledger_lock,
-    load_state, mutate_state, next_fresh_path, norm_rc, parse_kv_lines, read_state_unlocked, require_bash,
-    resolve_e2e_policy, resolve_executable, resolve_ledger, revoke_ro_if_drifted_unlocked, run_capture, run_git,
-    same_regular_files, validate_batch, verify_pre_freeze_tree, write_state_unlocked,
+    BUILD_AND_REVIEW_EPHEMERAL_KEYS, HARD_HYGIENE_TEST_SMELLS, HARD_HYGIENE_WEEDS, HYGIENE_PY, LIFECYCLE_SH,
+    MAX_LOCAL_AUTO_ROUNDS, REVIEW_EPHEMERAL_KEYS, SNAPSHOT_PY, active_e2e_policy, advance_local_closing,
+    allocate_post_build_paths, check_frozen_ro_live, check_pre_freeze_tree_drift, check_round_breaker,
+    clean_git_env, cycle_prefix, emit_kv_or_json, enforce_frozen_ro, fail, is_link_or_reparse,
+    kill_process_group_or_proc, ledger_lock, load_state, mutate_state, next_fresh_path, norm_rc, parse_kv_lines,
+    prepare_verify_cmd, read_state_unlocked, require_bash, resolve_e2e_policy, resolve_ledger,
+    revoke_ro_if_drifted_unlocked, run_capture, run_git, same_regular_files, validate_batch,
+    verify_pre_freeze_tree, write_state_unlocked,
 )
 
 
@@ -45,17 +47,11 @@ def cmd_pre_build(args):
         and (args.batch is not None or st["round"] > 1 or last_prep > 0 or bool(st.get("gpt_base_tree")))
     )
     if last_prep > 0 and not is_reset and rnd <= last_prep:
-        fail(
-            f"round {rnd} <= last_prepared_round ({last_prep}) already prepared; "
-            "run 'snapshot-pre-fix --from-reviewed' (or pass '--round 1 --batch <tag>' to reset)."
-        )
+        fail(f"round {rnd} <= last_prepared_round ({last_prep}) already prepared; run 'snapshot-pre-fix --from-reviewed' (or pass '--round 1 --batch <tag>' to reset).")
     b_pfx = cycle_prefix(batch, ext_rnd)
     report_path = next_fresh_path(ledger_dir, f"clean-pre{b_pfx}-r{rnd}", ".md")
 
-    res = run_capture(
-        [require_bash(), LIFECYCLE_SH, "pre-build", st["worktree_dir"], st["worktree_base_sha"], st["allowed_files_file"], report_path],
-        env=clean_git_env(),
-    )
+    res = run_capture([require_bash(), LIFECYCLE_SH, "pre-build", st["worktree_dir"], st["worktree_base_sha"], st["allowed_files_file"], report_path], env=clean_git_env())
     if res.returncode != 0:
         sys.exit(norm_rc(res.returncode))
     kv = parse_kv_lines(res.stdout)
@@ -65,11 +61,7 @@ def cmd_pre_build(args):
 
     consumed_tree = st.get("pre_fix_consumed_tree", "")
     if rnd > 1 and consumed_tree and tree_pre != consumed_tree:
-        fail(
-            "stale PRE_FIX_TREE was already consumed in a prior round, and worktree changed. "
-            "Run 'scripts/triad snapshot-pre-fix --ledger <LEDGER_DIR> --from-reviewed' to anchor fix-delta to the prior reviewed tree "
-            "(or reset via 'pre-build --round 1 --batch <tag>')."
-        )
+        fail("stale PRE_FIX_TREE was already consumed in a prior round, and worktree changed. Run 'scripts/triad snapshot-pre-fix --ledger <LEDGER_DIR> --from-reviewed' to anchor fix-delta to the prior reviewed tree (or reset via 'pre-build --round 1 --batch <tag>').")
 
     def _upd(s):
         s["round"] = rnd
@@ -93,19 +85,43 @@ def cmd_pre_build(args):
     emit_kv_or_json({"ROUND": rnd, "BATCH": batch, "TREE_PRE_BUILD": tree_pre, "PRE_BUILD_REPORT": report_path}, args.json)
 
 
+def _raise_sigterm(_signum, _frame):
+    raise SystemExit(143)
+
+
 def _run_verify_cmd(cmd_tokens, worktree_dir, log_path, timeout):
-    t0 = time.monotonic()
-    timed_out = False
+    if not worktree_dir or is_link_or_reparse(worktree_dir) or not os.path.isdir(worktree_dir):
+        fail(f"refusing symlinked/junctioned or invalid worktree_dir: {worktree_dir}")
+    t0, timed_out, proc, prev_term = time.monotonic(), False, None, None
+    if hasattr(os, "killpg") and hasattr(signal, "SIGTERM") and signal.getsignal(signal.SIGTERM) != signal.SIG_IGN:
+        try:
+            prev_term = signal.signal(signal.SIGTERM, _raise_sigterm)
+        except ValueError:
+            prev_term = None
     try:
         env = clean_git_env()
-        run_cmd = [resolve_executable(cmd_tokens[0], env, cwd=worktree_dir), *cmd_tokens[1:]]
+        run_cmd = prepare_verify_cmd(cmd_tokens, env, cwd=worktree_dir)
+        pkw = {"start_new_session": True} if hasattr(os, "killpg") else {}
         with open(log_path, "wb") as lf:
-            proc = subprocess.run(run_cmd, cwd=worktree_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout)
-            rc = norm_rc(proc.returncode)
+            proc = subprocess.Popen(run_cmd, cwd=worktree_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, **pkw)
+            rc = norm_rc(proc.wait(timeout=timeout))
     except subprocess.TimeoutExpired:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if proc is not None:
+            kill_process_group_or_proc(proc)
         timed_out, rc = True, 124
     except OSError as exc:
         fail(f"verification command failed to launch: {exc}")
+    except BaseException:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if proc is not None and (hasattr(os, "killpg") or proc.poll() is None):
+            kill_process_group_or_proc(proc)
+        raise
+    finally:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
     dur = round(time.monotonic() - t0, 2)
     try:
         with open(log_path, "r", encoding="utf-8", errors="ignore") as lfh:
@@ -154,37 +170,26 @@ def _mark_verify_started(ledger_dir, tree_pre, gen_before):
             write_state_unlocked(ledger_dir, cur_st)
 
 
-def _save_verified_receipt_checked(
-    ledger_dir, tree_pre, gen_before, name, receipt, expected_ro_fp="", expected_ro_verified=None
-):
+def _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, receipt, expected_ro_fp="", expected_ro_verified=None):
     with ledger_lock(ledger_dir):
         cur_st = read_state_unlocked(ledger_dir)
         if cur_st.get("pre_build_gen", 0) != gen_before or cur_st.get("tree_pre_build") != tree_pre:
             revoke_ro_if_drifted_unlocked(ledger_dir, cur_st)
-            fail(
-                f"pre-build state changed during verification (gen {gen_before}->{cur_st.get('pre_build_gen', 0)}); "
-                "stale receipt discarded. Re-run pre-build and verify."
-            )
+            fail(f"pre-build state changed during verification (gen {gen_before}->{cur_st.get('pre_build_gen', 0)}); stale receipt discarded. Re-run pre-build and verify.")
         if expected_ro_fp is not None and cur_st.get("ro_fp_before_file", "") != expected_ro_fp:
             revoke_ro_if_drifted_unlocked(ledger_dir, cur_st)
             fail("RO state changed during verification; stale receipt discarded. Re-run verify-ro and verify.")
         if expected_ro_verified is not None and cur_st.get("ro_verified_tree", "") != expected_ro_verified:
             fail("RO verification state changed during --qa verification; stale receipt discarded. Re-run verify-ro and verify --qa.")
-        kind = receipt_kind(receipt)
-        items = load_receipts(ledger_dir)
+        kind, items = receipt_kind(receipt), load_receipts(ledger_dir)
         if kind != "qa":
-            items = [
-                r for r in items
-                if not (r.get("tree") == tree_pre and r.get("pre_build_gen", 0) == gen_before and receipt_kind(r) == kind and r.get("name") == name)
-            ]
+            items = [r for r in items if not (r.get("tree") == tree_pre and r.get("pre_build_gen", 0) == gen_before and receipt_kind(r) == kind and r.get("name") == name)]
         items.append(receipt)
         dirty = False
         if not cur_st.get("verify_started"):
-            cur_st["verify_started"] = True
-            dirty = True
+            cur_st["verify_started"] = dirty = True
         if kind == "qa" and not cur_st.get("qa_required"):
-            cur_st["qa_required"] = True
-            dirty = True
+            cur_st["qa_required"] = dirty = True
         if dirty:
             write_state_unlocked(ledger_dir, cur_st)
         save_receipts(ledger_dir, items)
@@ -246,11 +251,7 @@ def cmd_verify(args):
         log_path = next_fresh_path(ledger_dir, f"repro-{name}", ".log")
         rc, dur, timed_out, tail_text = _run_verify_cmd(cmd_tokens, st["worktree_dir"], log_path, args.timeout)
         status = "INCONCLUSIVE" if timed_out else ("REPRO_NOT_REPRODUCED" if rc == 0 else "REPRO_CONFIRMED")
-        receipt = _make_receipt(
-            name, "repro", live_tree, st["round"], status, rc, dur,
-            cmd=" ".join(shlex.quote(t) for t in cmd_tokens), summary=(args.summary or "").strip(),
-            artifact=artifact, tail=tail_text,
-        )
+        receipt = _make_receipt(name, "repro", live_tree, st["round"], status, rc, dur, cmd=" ".join(shlex.quote(t) for t in cmd_tokens), summary=(args.summary or "").strip(), artifact=artifact, tail=tail_text)
         with ledger_lock(ledger_dir):
             cur_st = read_state_unlocked(ledger_dir)
             cur_items = load_receipts(ledger_dir)
@@ -259,10 +260,7 @@ def cmd_verify(args):
             items = [r for r in cur_items if not (r.get("mode") == "repro" and r.get("name") == name)]
             items.append(receipt)
             save_receipts(ledger_dir, items)
-        emit_kv_or_json(
-            {"VERIFY_NAME": name, "VERIFY_STATUS": status, "EXIT_CODE": rc, "DURATION_S": dur, "LOG_FILE": log_path, "TREE": live_tree},
-            args.json,
-        )
+        emit_kv_or_json({"VERIFY_NAME": name, "VERIFY_STATUS": status, "EXIT_CODE": rc, "DURATION_S": dur, "LOG_FILE": log_path, "TREE": live_tree}, args.json)
         if timed_out:
             sys.exit(124)
         if rc == 0:
@@ -443,9 +441,7 @@ def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, 
     payload = {
         "ROUND": rnd, "VERIFIED_TREE": vtree, "VERIFIED_FP_FILE": vfp_path, "POST_BUILD_REPORT": report_path,
         "HYGIENE_CLEAN": bool(hyg.get("clean")), "E2E_POLICY": e2e_policy, "QA_REQUIRED": bool(updated.get("qa_required", False)),
-        "VERIFY_RECEIPTS": len(cur_receipts),
-        "E2E_RECEIPTS": sum(1 for r in cur_receipts if receipt_kind(r) == "e2e"),
-        "QA_RECEIPTS": sum(1 for r in cur_receipts if receipt_kind(r) == "qa"),
+        "VERIFY_RECEIPTS": len(cur_receipts), "E2E_RECEIPTS": sum(1 for r in cur_receipts if receipt_kind(r) == "e2e"), "QA_RECEIPTS": sum(1 for r in cur_receipts if receipt_kind(r) == "qa"),
     }
     return payload, updated
 

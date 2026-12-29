@@ -36,7 +36,13 @@ def _rg(wt, args, env=None, inp=None):
     )
 
 
+def _reject_linked_worktree(wt):
+    if not wt or _load_compat().is_link_or_reparse(wt):
+        raise RuntimeError(f"refusing symlinked/junctioned worktree_dir: {wt}")
+
+
 def snapshot_tree(wt):
+    _reject_linked_worktree(wt)
     clean = _clean_env()
     if os.name == "nt":
         juncs = _load_compat().find_active_junctions(wt, env=clean)
@@ -134,8 +140,14 @@ def _load_sibling(name):
     return mod
 
 
+_COMPAT = None
+
+
 def _load_compat():
-    return _load_sibling("triad_compat")
+    global _COMPAT
+    if _COMPAT is None:
+        _COMPAT = _load_sibling("triad_compat")
+    return _COMPAT
 
 
 _AA = _load_sibling("anti_anchor")
@@ -186,6 +198,7 @@ def _snap_local_nav(root_wt):
 
 
 def snapshot_ro_fp(root_wt):
+    _reject_linked_worktree(root_wt)
     clean = _clean_env()
     out = ["===ROOT===\n", _snap_repo(root_wt)]
     sub_raw = _rg(
@@ -340,14 +353,22 @@ def main():
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace", newline="\n")
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: snapshot.py <tree|ro-fp|extract-root-tree|export-patch|realpath|assert-outside> ...\n")
+        sys.stderr.write("Usage: snapshot.py <tree|ro-fp|extract-root-tree|export-patch|realpath|realpath-nolink|assert-outside> ...\n")
         sys.exit(2)
     cmd = sys.argv[1]
     args = sys.argv[2:]
     if cmd == "tree" and len(args) == 1:
-        print(snapshot_tree(args[0]))
+        try:
+            print(snapshot_tree(args[0]))
+        except RuntimeError as exc:
+            sys.stderr.write(f"ERROR: {exc}\n")
+            sys.exit(1)
     elif cmd == "ro-fp" and len(args) == 1:
-        sys.stdout.write(snapshot_ro_fp(args[0]))
+        try:
+            sys.stdout.write(snapshot_ro_fp(args[0]))
+        except RuntimeError as exc:
+            sys.stderr.write(f"ERROR: {exc}\n")
+            sys.exit(1)
     elif cmd == "extract-root-tree" and len(args) == 1:
         val = extract_root_tree(args[0])
         if not val:
@@ -357,6 +378,15 @@ def main():
         export_patch_atomic(args[0], args[1], args[2], args[3])
     elif cmd == "realpath" and len(args) == 1:
         print(os.path.realpath(args[0]))
+    elif cmd == "realpath-nolink" and len(args) == 1:
+        raw_p = args[0]
+        if not raw_p:
+            sys.stderr.write("ERROR: refusing empty path\n")
+            sys.exit(2)
+        if _load_compat().is_link_or_reparse(raw_p):
+            sys.stderr.write(f"ERROR: refusing symlinked/junctioned worktree_dir: {raw_p}\n")
+            sys.exit(2)
+        print(os.path.realpath(raw_p))
     elif cmd == "assert-outside" and len(args) >= 2:
         assert_outside_repo(args[0], args[1:])
     else:

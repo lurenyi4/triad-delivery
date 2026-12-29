@@ -47,7 +47,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON_BIN="${TRIAD_PYTHON:-}"; if [ -z "$PYTHON_BIN" ]; then for _p in python3 python; do "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info>=(3,9) else 1)' >/dev/null 2>&1 && { PYTHON_BIN="$_p"; break; }; done; PYTHON_BIN="${PYTHON_BIN:-python3}"; fi
 
 realpath_py() {
-  "$PYTHON_BIN" -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  "$PYTHON_BIN" -B "$SCRIPT_DIR/lib/snapshot.py" realpath "$1"
 }
 
 WORKTREE_INPUT="$1"
@@ -56,6 +56,8 @@ ALLOWED_RAW="$3"
 REPORT_RAW="$4"
 ALLOWED_FILES_FILE="$(realpath_py "$ALLOWED_RAW")"
 REPORT_FILE="$(realpath_py "$REPORT_RAW")"
+
+WORKTREE_REAL="$("$PYTHON_BIN" -B "$SCRIPT_DIR/lib/snapshot.py" realpath-nolink "$WORKTREE_INPUT")"
 
 if [ ! -d "$WORKTREE_INPUT" ]; then
   echo "ERROR: worktree_dir does not exist: $WORKTREE_INPUT" >&2
@@ -67,7 +69,6 @@ if [ "$(git -C "$WORKTREE_INPUT" rev-parse --is-inside-work-tree 2>/dev/null || 
   exit 2
 fi
 
-WORKTREE_REAL="$(realpath_py "$WORKTREE_INPUT")"
 _TOP_RAW="$(git -C "$WORKTREE_REAL" rev-parse --show-toplevel 2>/dev/null || true)"
 if [ -z "$_TOP_RAW" ]; then
   echo "ERROR: failed to resolve git worktree root for: $WORKTREE_REAL" >&2
@@ -133,22 +134,11 @@ if _tc.has_trailing_sep(rep_raw):
     sys.stderr.write(f"ERROR: report_file must be a regular file path without trailing separator: {rep_raw}\n")
     sys.exit(2)
 
-for cand_p in (rep_raw, rep):
+for cand_p in (rep_raw, rep, os.path.abspath(rep_raw), os.path.abspath(rep)):
     bad = _tc.check_parent_components_are_dirs(cand_p)
     if bad:
         sys.stderr.write(f"ERROR: report_file parent path component is not a directory: {bad}\n")
         sys.exit(2)
-    cur = os.path.dirname(os.path.abspath(cand_p))
-    while cur:
-        if os.path.lexists(cur):
-            if not os.path.isdir(cur):
-                sys.stderr.write(f"ERROR: report_file parent path component is not a directory: {cur}\n")
-                sys.exit(2)
-            break
-        par = os.path.dirname(cur)
-        if par == cur:
-            break
-        cur = par
 
 roots = [("worktree", wt), ("git-dir", git_dir), ("git-common-dir", git_common)]
 seen_roots = {os.path.normcase(os.path.realpath(r)) for _, r in roots}
@@ -195,6 +185,9 @@ exec "$PYTHON_BIN" -B - "$SCRIPT_DIR/lib" "$WORKTREE_REAL" "$BASE_COMMIT" "$ALLO
 import importlib.util, os, shutil, signal, subprocess, sys, tempfile, unicodedata
 
 lib_dir, wt, base_sha, allow_path, report_path = sys.argv[1:6]
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace", newline="\n")
 _cs = importlib.util.spec_from_file_location("_tc", os.path.join(lib_dir, "triad_compat.py"))
 _tc = importlib.util.module_from_spec(_cs); _cs.loader.exec_module(_tc)
 _hs = importlib.util.spec_from_file_location("_hg", os.path.join(lib_dir, "hygiene_git.py"))
@@ -257,7 +250,7 @@ def load_allowlist(path):
     glob_chars = (b"*", b"?", b"[", b"]")
     with open(path, "rb") as fh:
         for lineno, raw in enumerate(fh.read().splitlines(), 1):
-            if lineno == 1 and raw.startswith(b"\xef\xbb\xbf"):
+            if _tc.IS_WIN and lineno == 1 and raw.startswith(b"\xef\xbb\xbf"):
                 raw = raw[3:]
             if raw.endswith(b"\r"):
                 raw = raw[:-1]

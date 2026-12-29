@@ -11,42 +11,33 @@ export PYTHONUTF8=1
 [ -d /usr/bin ] && case ":$PATH:" in *:/usr/bin:*) ;; *) PATH="$PATH:/usr/bin" ;; esac
 safe_stderr() { (printf '%s\n' "$*" >&2) || true; }
 
-[ $# -eq 4 ] || {
-  safe_stderr "Usage: commit-reviewed-tree.sh <worktree_dir> <worktree_base_sha> <reviewed_tree> <commit_msg>"
+MSG_FROM_STDIN=0
+if [ "${1:-}" = "--msg-stdin" ]; then
+  MSG_FROM_STDIN=1
+  shift
+fi
+if { [ "$MSG_FROM_STDIN" -eq 1 ] && [ $# -ne 3 ]; } || { [ "$MSG_FROM_STDIN" -eq 0 ] && [ $# -ne 4 ]; }; then
+  safe_stderr "Usage: commit-reviewed-tree.sh [--msg-stdin] <worktree_dir> <worktree_base_sha> <reviewed_tree> [<commit_msg>]"
   exit 2
-}
+fi
 WT="$1"
 WORKTREE_BASE_SHA="$2"
 REVIEWED_TREE="$3"
-COMMIT_MSG="$4"
-
-[ -d "$WT" ] && [ "$(git -C "$WT" rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ] \
-  || { safe_stderr "ERROR: invalid worktree_dir: $WT"; exit 2; }
-[ -n "$COMMIT_MSG" ] || { safe_stderr "ERROR: commit_msg must be non-empty"; exit 2; }
-
-PRE_COMMIT_HEAD="$(git -C "$WT" rev-parse --verify HEAD)"
-if [ "$PRE_COMMIT_HEAD" != "$WORKTREE_BASE_SHA" ]; then
-  safe_stderr "ERROR: PRE_COMMIT_HEAD ($PRE_COMMIT_HEAD) != WORKTREE_BASE_SHA ($WORKTREE_BASE_SHA)"
-  exit 2
-fi
+COMMIT_MSG="${4:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SNAPSHOT_PY="$SCRIPT_DIR/lib/snapshot.py"
 PYTHON_BIN="${TRIAD_PYTHON:-}"; if [ -z "$PYTHON_BIN" ]; then for _p in python3 python; do "$_p" -c 'import sys; raise SystemExit(0 if sys.version_info>=(3,9) else 1)' >/dev/null 2>&1 && { PYTHON_BIN="$_p"; break; }; done; PYTHON_BIN="${PYTHON_BIN:-python3}"; fi
 
-REAL_IDX="$(git -c core.hooksPath=/dev/null -C "$WT" rev-parse --path-format=absolute --git-path index)"
 IDX_BAK=""
+MSG_TMP=""
+REAL_IDX=""
 HAD_IDX=0
 COMMIT_DONE=0
-RESTORE_IDX_ON_FAIL=1
-if [ -f "$REAL_IDX" ]; then
-  HAD_IDX=1
-  IDX_BAK="$(mktemp "${TMPDIR:-/tmp}/triad-idx-bak.XXXXXX")"
-  cp -p "$REAL_IDX" "$IDX_BAK"
-fi
+RESTORE_IDX_ON_FAIL=0
 restore_index_on_exit() {
   local ec=$?
-  if [ "$ec" -ne 0 ] && [ "$COMMIT_DONE" -eq 0 ] && [ "$RESTORE_IDX_ON_FAIL" -eq 1 ]; then
+  if [ "$ec" -ne 0 ] && [ "$COMMIT_DONE" -eq 0 ] && [ "$RESTORE_IDX_ON_FAIL" -eq 1 ] && [ -n "$REAL_IDX" ]; then
     local cur_head cur_tree
     cur_head="$(git -c core.hooksPath=/dev/null -C "$WT" rev-parse --verify HEAD 2>/dev/null || true)"
     cur_tree="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" tree "$WT" 2>/dev/null || true)"
@@ -59,9 +50,35 @@ restore_index_on_exit() {
       fi
     fi
   fi
-  rm -f "$IDX_BAK" "${REAL_IDX}.triad-restore.$$" 2>/dev/null || true
+  rm -f "$IDX_BAK" "$MSG_TMP" ${REAL_IDX:+"${REAL_IDX}.triad-restore.$$"} 2>/dev/null || true
 }
 trap restore_index_on_exit EXIT
+
+[ -n "$WT" ] || { safe_stderr "ERROR: invalid worktree_dir: <empty>"; exit 2; }
+WT="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath-nolink "$WT")" || exit 2
+[ -d "$WT" ] && [ "$(git -C "$WT" rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ] \
+  || { safe_stderr "ERROR: invalid worktree_dir: $WT"; exit 2; }
+if [ "$MSG_FROM_STDIN" -eq 1 ]; then
+  MSG_TMP="$(mktemp "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/triad-msg.XXXXXX")"
+  cat > "$MSG_TMP"
+  LC_ALL=C grep -q '[^[:space:]]' "$MSG_TMP" || { safe_stderr "ERROR: commit_msg must be non-empty"; exit 2; }
+else
+  case "$COMMIT_MSG" in *[![:space:]]*) ;; *) safe_stderr "ERROR: commit_msg must be non-empty"; exit 2 ;; esac
+fi
+
+PRE_COMMIT_HEAD="$(git -C "$WT" rev-parse --verify HEAD)"
+if [ "$PRE_COMMIT_HEAD" != "$WORKTREE_BASE_SHA" ]; then
+  safe_stderr "ERROR: PRE_COMMIT_HEAD ($PRE_COMMIT_HEAD) != WORKTREE_BASE_SHA ($WORKTREE_BASE_SHA)"
+  exit 2
+fi
+
+REAL_IDX="$(git -c core.hooksPath=/dev/null -C "$WT" rev-parse --path-format=absolute --git-path index)"
+if [ -f "$REAL_IDX" ]; then
+  HAD_IDX=1
+  IDX_BAK="$(mktemp "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/triad-idx-bak.XXXXXX")"
+  cp -p "$REAL_IDX" "$IDX_BAK"
+fi
+RESTORE_IDX_ON_FAIL=1
 
 # Clear hidden assume-unchanged / skip-worktree flags on existing tracked files before staging
 "$PYTHON_BIN" -B - "$SCRIPT_DIR/lib" "$WT" <<'PY'
@@ -72,7 +89,11 @@ env = {k: v for k, v in os.environ.items() if k not in drop}
 if os.name == "nt":
     cs = importlib.util.spec_from_file_location("_tc", os.path.join(lib_dir, "triad_compat.py"))
     tc = importlib.util.module_from_spec(cs); cs.loader.exec_module(tc)
-    juncs = tc.find_active_junctions(wt, env=env)
+    try:
+        juncs = tc.find_active_junctions(wt, env=env)
+    except RuntimeError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        sys.exit(2)
     if juncs:
         sys.stderr.write(f"ERROR: refusing to stage worktree containing NTFS junction(s): {', '.join(juncs)}\n")
         sys.exit(2)
@@ -106,7 +127,11 @@ if [ "$STAGED_TREE" != "$REVIEWED_TREE" ]; then
   exit 2
 fi
 
-printf '%s\n' "$COMMIT_MSG" | git -C "$WT" commit -F - >&2
+if [ "$MSG_FROM_STDIN" -eq 1 ]; then
+  git -C "$WT" commit -F "$MSG_TMP" >&2
+else
+  printf '%s\n' "$COMMIT_MSG" | git -C "$WT" commit -F - >&2
+fi
 
 COMMITTED_TREE="$(git -C "$WT" rev-parse 'HEAD^{tree}')"
 POST_WT_TREE="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" tree "$WT")"

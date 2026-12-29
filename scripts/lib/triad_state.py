@@ -11,7 +11,7 @@ import tempfile
 
 from .triad_compat import (
     file_lock, find_bash, is_fs_root, is_link_or_reparse,
-    resolve_executable, strip_trailing_sep,
+    kill_process_group_or_proc, prepare_verify_cmd, resolve_executable, strip_trailing_sep,
 )
 
 LIB_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -89,9 +89,8 @@ def require_bash():
 def path_inside(path, root):
     np = os.path.normcase(os.path.realpath(path))
     nr = os.path.normcase(os.path.realpath(root))
-    if is_fs_root(nr):
-        return np == nr or np.startswith(nr)
-    if np == nr or np.startswith(nr + os.sep):
+    prefix = nr if nr.endswith(os.sep) else nr + os.sep
+    if np == nr or np.startswith(prefix):
         return True
     if os.path.exists(nr):
         cur = np
@@ -287,7 +286,7 @@ def local_closing_limit(st):
 def advance_local_closing(st, rnd, local_closing, allow_after):
     limit = local_closing_limit(st)
     if allow_after and rnd > limit:
-        limit = ((rnd - 1) // LOCAL_CHECKPOINT_STEP + 1) * LOCAL_CHECKPOINT_STEP
+        limit = limit + LOCAL_CHECKPOINT_STEP
     st["local_closing_limit"] = limit
     if MAX_AUTO_ROUNDS < rnd <= limit and (local_closing or allow_after or st.get("local_closing_round", 0) == rnd):
         st["local_closing_round"] = rnd
@@ -295,22 +294,22 @@ def advance_local_closing(st, rnd, local_closing, allow_after):
         st["local_closing_round"] = 0
 
 
-def next_local_closing_round(rnd, cur_local, local_closing, limit=MAX_LOCAL_AUTO_ROUNDS, allow_after=False):
-    if MAX_AUTO_ROUNDS < rnd <= limit and (local_closing or allow_after or cur_local == rnd):
-        return rnd
-    return 0
-
-
 def check_round_breaker(rnd, last_prep, st, allow_after, local_closing):
-    if rnd <= MAX_AUTO_ROUNDS or allow_after:
+    if rnd <= MAX_AUTO_ROUNDS:
         return
     limit = local_closing_limit(st)
+    if allow_after:
+        if rnd > limit and last_prep < limit:
+            fail(f"--allow-after-breaker beyond R{limit} requires reaching checkpoint R{limit} first (last_prepared_round={last_prep}).")
+        if rnd > limit + LOCAL_CHECKPOINT_STEP:
+            fail(f"--allow-after-breaker unlocks at most one {LOCAL_CHECKPOINT_STEP}-round checkpoint window (round {rnd} > {limit + LOCAL_CHECKPOINT_STEP}).")
+        return
     if local_closing or st.get("local_closing_round", 0) == rnd:
         if last_prep < MAX_AUTO_ROUNDS:
             fail(f"--local-closing requires at least {MAX_AUTO_ROUNDS} prepared rounds (last_prepared_round={last_prep}).")
         if rnd <= limit:
             return
-        next_lim = ((rnd - 1) // LOCAL_CHECKPOINT_STEP + 1) * LOCAL_CHECKPOINT_STEP
+        next_lim = limit + LOCAL_CHECKPOINT_STEP
         fail(
             f"R{limit} local circuit-breaker reached (round {rnd} > {limit}; checkpoint every {LOCAL_CHECKPOINT_STEP} rounds). "
             f"Halt and remind user; pass --allow-after-breaker to unlock rounds {limit + 1}-{next_lim} "
@@ -332,9 +331,9 @@ def make_isolated_temp_dir(prefix, worktree_dir, ledger_dir):
     return d
 
 
-def run_capture(cmd, env=None):
+def run_capture(cmd, env=None, input_text=None):
     return subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=None, text=True, encoding="utf-8", errors="replace", env=env,
+        cmd, input=input_text, stdout=subprocess.PIPE, stderr=None, text=True, encoding="utf-8", errors="replace", env=env,
     )
 
 

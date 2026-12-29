@@ -2,7 +2,6 @@
 
 import os
 import re
-import stat
 
 _AL = r"(?<![A-Za-z0-9_])"
 _AR = r"(?![A-Za-z0-9_])"
@@ -237,18 +236,13 @@ def strip_md_inline(text):
     return _MD_INLINE_RE.sub("", text or "")
 
 
-def is_reparse_link(path):
-    """Return True for POSIX/Windows symlinks AND Windows NTFS directory junctions (mklink /J)."""
-    if os.path.islink(path):
-        return True
-    if os.name == "nt":
-        if hasattr(os.path, "isjunction"):
-            return os.path.isjunction(path)
-        try:
-            return getattr(os.lstat(path), "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-        except OSError:
-            return False
-    return False
+try:
+    from .triad_compat import is_link_or_reparse as is_reparse_link
+except ImportError:
+    import importlib.util as _ilu
+    _cs = _ilu.spec_from_file_location("_triad_compat", os.path.join(os.path.dirname(os.path.realpath(__file__)), "triad_compat.py"))
+    _cm = _ilu.module_from_spec(_cs); _cs.loader.exec_module(_cm)
+    is_reparse_link = _cm.is_link_or_reparse
 
 
 def canon_rel_path(rel_path, is_nt=None):

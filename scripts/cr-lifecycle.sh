@@ -31,12 +31,13 @@ trap 'cleanup_tmps; exit 143' TERM
 
 validate_worktree_root() {
   local raw="$1"
-  [ -n "$raw" ] && [ -d "$raw" ] || { safe_stderr "ERROR: worktree must be an existing directory: ${raw:-<empty>}"; exit 2; }
+  [ -n "$raw" ] || { safe_stderr "ERROR: worktree must be an existing directory: <empty>"; exit 2; }
   local wt_real wt_top
-  wt_real="$("$PYTHON_BIN" "$SNAPSHOT_PY" realpath "$raw")" || { safe_stderr "ERROR: failed to resolve worktree: $raw"; exit 2; }
+  wt_real="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath-nolink "$raw")" || exit 2
+  [ -d "$raw" ] || { safe_stderr "ERROR: worktree must be an existing directory: $raw"; exit 2; }
   wt_top="$(git -C "$wt_real" rev-parse --show-toplevel 2>/dev/null || true)"
   [ "$(git -C "$wt_real" rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ] \
-    && [ -n "$wt_top" ] && [ "$("$PYTHON_BIN" "$SNAPSHOT_PY" realpath "$wt_top")" = "$wt_real" ] \
+    && [ -n "$wt_top" ] && [ "$("$PYTHON_BIN" -B "$SNAPSHOT_PY" realpath "$wt_top")" = "$wt_real" ] \
     || { safe_stderr "ERROR: path must be a git worktree root: $wt_real"; exit 2; }
   printf '%s' "$wt_real"
 }
@@ -66,9 +67,14 @@ for item in sub_raw.split(b"\x00"):
     rel = os.fsdecode(item)
     full = os.path.join(wt, rel)
     if os.path.isdir(full) and os.path.exists(os.path.join(full, ".git")):
-        if os.name == "nt" and snap_mod._load_compat().find_active_junctions(full, env=env):
-            dirty.append(rel)
-            continue
+        if os.name == "nt":
+            try:
+                if snap_mod._load_compat().find_active_junctions(full, env=env):
+                    dirty.append(rel)
+                    continue
+            except RuntimeError as exc:
+                sys.stderr.write(f"ERROR: {exc}\n")
+                sys.exit(2)
         st = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "-C", full, "--no-optional-locks", "status", "--porcelain=v1"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
@@ -81,7 +87,11 @@ for item in sub_raw.split(b"\x00"):
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         if ht.returncode == 0:
-            live_tree = snap_mod.snapshot_tree(full)
+            try:
+                live_tree = snap_mod.snapshot_tree(full)
+            except RuntimeError as exc:
+                sys.stderr.write(f"ERROR: {exc}\n")
+                sys.exit(2)
             if live_tree != ht.stdout.decode("utf-8").strip():
                 dirty.append(rel)
 if dirty:

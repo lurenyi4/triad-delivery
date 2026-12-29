@@ -79,8 +79,11 @@ def _list_worktree_files(worktree_dir, key_fn=None):
             if r_c.returncode == 0:
                 tracked = {os.fsdecode(b).replace("\\", "/") for b in r_c.stdout.split(b"\x00") if b}
                 kf = key_fn or path_key_fn(worktree_dir)
-                untracked = _hg.list_untracked_files(worktree_dir, tracked_set=tracked, is_link_fn=is_reparse_link, key_fn=kf)
-                return sorted(tracked | set(untracked))
+                try:
+                    untracked = _hg.list_untracked_files(worktree_dir, tracked_set=tracked, is_link_fn=is_reparse_link, key_fn=kf, ignore_scan_errors=True)
+                    return sorted(tracked | set(untracked))
+                except RuntimeError:
+                    pass
     rels = []
     stack = [worktree_dir]
     while stack:

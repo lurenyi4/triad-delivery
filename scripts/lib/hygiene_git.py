@@ -69,7 +69,7 @@ def _git_check_ignore(wt, paths):
     raise RuntimeError(f"git check-ignore failed ({res.returncode}): {res.stderr.decode('utf-8', 'ignore').strip()}")
 
 
-def list_untracked_files(wt, tracked_set=None, is_link_fn=os.path.islink, key_fn=None, include_nested_git=False):
+def list_untracked_files(wt, tracked_set=None, is_link_fn=os.path.islink, key_fn=None, include_nested_git=False, ignore_scan_errors=False):
     """List untracked non-ignored repo-relative paths without traversing Windows NTFS junctions or symlinks."""
     if os.name != "nt":
         res = run_git(wt, ["ls-files", "--others", "--exclude-standard", "-z"])
@@ -89,8 +89,10 @@ def list_untracked_files(wt, tracked_set=None, is_link_fn=os.path.islink, key_fn
         for cur_dir in frontier:
             try:
                 entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
-            except OSError:
-                continue
+            except OSError as exc:
+                if ignore_scan_errors:
+                    continue
+                raise RuntimeError(f"failed to scan directory ({cur_dir}): {exc}") from exc
             for entry in entries:
                 name = entry.name
                 if name.lower() == ".git":

@@ -324,7 +324,7 @@ def analyze(wt, base_sha, max_lines, scan_workspace_nav=False, ledger_dir=""):
 def main():
     for _s in (sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):
-            _s.reconfigure(encoding="utf-8", errors="replace")
+            _s.reconfigure(encoding="utf-8", errors="replace", newline="\n")
     p = argparse.ArgumentParser(description="Read-only Step 2 diff hygiene scanner.")
     p.add_argument("worktree")
     p.add_argument("base_sha")
@@ -339,7 +339,11 @@ def main():
         sys.stderr.write(f"ERROR: worktree not found: {args.worktree}\n")
         sys.exit(2)
 
-    report = analyze(args.worktree, args.base_sha, args.max_lines, scan_workspace_nav=args.scan_workspace_nav, ledger_dir=args.ledger_dir)
+    try:
+        report = analyze(args.worktree, args.base_sha, args.max_lines, scan_workspace_nav=args.scan_workspace_nav, ledger_dir=args.ledger_dir)
+    except RuntimeError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        sys.exit(2)
     if args.as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

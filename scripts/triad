@@ -240,6 +240,15 @@ def cmd_status(args):
     emit_kv_or_json(summary, args.json)
 
 
+def _valid_breaker(val):
+    if val in ("none", "premise", "r2_div", "r3"):
+        return val
+    m = re.fullmatch(r"r([1-9][0-9]*)_local", val)
+    if m and int(m.group(1)) % _triad_state.LOCAL_CHECKPOINT_STEP == 0:
+        return val
+    raise argparse.ArgumentTypeError(f"invalid breaker value: {val!r} (expected none, premise, r2_div, r3, or r<5n>_local)")
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="triad",
@@ -374,7 +383,7 @@ def build_parser():
     sp.add_argument("--tier", choices=["read-only", "standard", "high-rigor"], default="")
     sp.add_argument("--cr-rounds", type=int, default=None)
     sp.add_argument("--cr-seats", default=None, help="Seat count (non-negative int or 'unknown').")
-    sp.add_argument("--breaker", choices=["none", "premise", "r2_div", "r3", "r5_local", "r10_local"], default="none")
+    sp.add_argument("--breaker", type=_valid_breaker, default="none", help="Breaker trigger: none, premise, r2_div, r3, or r<5n>_local (e.g. r5_local, r10_local, r15_local).")
     sp.add_argument("--caught", default="none", help="Verified blockers per seat/stage e.g. neon_r1_full=1,gpt_r1_full=2,gpt_foc=0 or none.")
     sp.add_argument("--rejected", default="0", help="Rejected external findings: non-negative int, 'unknown', or per-seat/stage e.g. gpt=4,neon=1 or gpt_r1_full=2.")
     sp.add_argument("--verify-status", choices=["VERIFIED", "PENDING", "INCONCLUSIVE"], default="")
