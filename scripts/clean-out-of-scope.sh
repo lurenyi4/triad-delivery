@@ -248,37 +248,32 @@ def run_git(args, cwd=wt, check=True, env=None, input_bytes=None):
 def load_allowlist(path):
     allowed = set()
     glob_chars = (b"*", b"?", b"[", b"]")
+    def _bad(msg):
+        sys.stderr.write(f"ERROR: {msg}\n")
+        sys.exit(2)
     with open(path, "rb") as fh:
         for lineno, raw in enumerate(fh.read().splitlines(), 1):
-            if _tc.IS_WIN and lineno == 1 and raw.startswith(b"\xef\xbb\xbf"):
+            if lineno == 1 and raw.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
+                _bad(f"UTF-16/UTF-32 BOM not allowed in allowed_files_file at {path}:{lineno}; save as UTF-8")
+            if lineno == 1 and raw.startswith(b"\xef\xbb\xbf"):
+                if not _tc.IS_WIN:
+                    _bad(f"UTF-8 BOM not allowed in allowed_files_file on POSIX at {path}:{lineno}; save as UTF-8 without BOM")
                 raw = raw[3:]
-            if raw.endswith(b"\r"):
-                raw = raw[:-1]
+            if b"\xef\xbb\xbf" in raw:
+                _bad(f"stray UTF-8 BOM not allowed in allowed_files_file at {path}:{lineno}")
             # 与 SKILL.md 规格一致：严禁空行、绝对路径、~、尾斜杠、通配符、NUL 及空/./.. 路径段
             if not raw or not raw.strip():
-                sys.stderr.write(f"ERROR: blank line not allowed in allowed_files_file at {path}:{lineno}\n")
-                sys.exit(2)
+                _bad(f"blank line not allowed in allowed_files_file at {path}:{lineno}")
             bad_win = _tc.IS_WIN and (b"\\" in raw or (len(raw) >= 2 and raw[0:1].isalpha() and raw[1:2] == b":"))
             if raw.startswith(b"/") or raw.startswith(b"~") or raw.endswith(b"/") or b"\x00" in raw or bad_win:
-                sys.stderr.write(
-                    f"ERROR: invalid repo-relative path at {path}:{lineno}: {os.fsdecode(raw)!r} (must be canonical POSIX repo-relative file path without leading /, ~, or trailing /)\n"
-                )
-                sys.exit(2)
+                _bad(f"invalid repo-relative path at {path}:{lineno}: {os.fsdecode(raw)!r} (must be canonical POSIX repo-relative file path without leading /, ~, or trailing /)")
             if any(ch in raw for ch in glob_chars):
-                sys.stderr.write(
-                    f"ERROR: wildcards are forbidden in allowed_files_file at {path}:{lineno}: {os.fsdecode(raw)!r}\n"
-                )
-                sys.exit(2)
-            parts = raw.split(b"/")
-            if any(part in (b"", b".", b"..") for part in parts):
-                sys.stderr.write(
-                    f"ERROR: invalid path segment (empty/./..) at {path}:{lineno}: {os.fsdecode(raw)!r}\n"
-                )
-                sys.exit(2)
+                _bad(f"wildcards are forbidden in allowed_files_file at {path}:{lineno}: {os.fsdecode(raw)!r}")
+            if any(part in (b"", b".", b"..") for part in raw.split(b"/")):
+                _bad(f"invalid path segment (empty/./..) at {path}:{lineno}: {os.fsdecode(raw)!r}")
             allowed.add(raw)
     if not allowed:
-        sys.stderr.write(f"ERROR: allowed_files_file contains no valid paths: {path}\n")
-        sys.exit(2)
+        _bad(f"allowed_files_file contains no valid paths: {path}")
     return allowed
 
 def diff_with_cleared_tmp_index(repo_dir, diff_args):

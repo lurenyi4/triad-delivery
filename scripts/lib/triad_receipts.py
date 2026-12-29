@@ -1,7 +1,9 @@
 """Empirical verification receipt storage, artifact path validation, and sanitized reviewer evidence writer."""
 
+import datetime
 import json
 import os
+import re
 import tempfile
 
 from . import handoffs
@@ -11,6 +13,63 @@ from .triad_state import fail, paths_overlap
 
 def receipts_path(ledger_dir):
     return os.path.join(ledger_dir, "verify-receipts.json")
+
+
+def repro_blocked(st, receipts):
+    return bool(
+        st.get("verify_started") or st.get("prepared_rounds") or st.get("last_prepared_round", 0) > 0
+        or st.get("verified_tree") or st.get("commit_sha")
+        or any(isinstance(r, dict) and r.get("mode") != "repro" for r in receipts)
+    )
+
+
+def make_receipt(name, mode, tree, rnd, status, exit_code, dur, cmd="", summary="", artifact="", tail="", kind=None, gen=None):
+    rec = {
+        "name": name, "mode": mode, "tree": tree, "round": rnd,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "status": status, "exit_code": exit_code, "duration_s": dur,
+        "command": cmd, "summary": summary, "artifact": artifact, "output_tail": tail,
+    }
+    if kind is not None:
+        rec["kind"] = kind
+    if gen is not None:
+        rec["pre_build_gen"] = gen
+    return rec
+
+
+def validate_verify_args(args, is_qa):
+    name = args.name.strip()
+    if not re.match(r"^[A-Za-z0-9_.-]+$", name):
+        fail(f"invalid --name (use alphanumeric/._- only): {name}")
+    cmd_tokens = list(args.cmd or [])
+    if cmd_tokens and cmd_tokens[0] == "--":
+        cmd_tokens = cmd_tokens[1:]
+    req_tree = (getattr(args, "tree", "") or "").strip()
+    if is_qa:
+        if args.repro or args.e2e:
+            fail("--qa cannot be combined with --repro or --e2e")
+        if not args.record_only or args.cmd:
+            fail("--qa requires --record-only (no command after '--'); invoke configured external QA skill/harness directly")
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", req_tree):
+            fail("--qa requires --tree <40/64-char REVIEWED_TREE> matching the tested frozen candidate")
+    elif req_tree:
+        fail("--tree is only valid with --qa")
+    if args.repro:
+        if args.record_only or args.status or args.e2e:
+            fail("--repro cannot be combined with --record-only, --status, or --e2e")
+        if not cmd_tokens:
+            fail("provide a failing reproduction command after '--' when using --repro")
+    elif args.record_only:
+        if not args.status:
+            fail("--record-only requires --status VERIFIED|INCONCLUSIVE|NOT_VERIFIED")
+        if not (args.summary or "").strip():
+            fail("--record-only requires non-empty --summary")
+    else:
+        if args.status == "VERIFIED":
+            fail("--status VERIFIED is automatic on rc=0; do not pass --status VERIFIED in command mode.")
+        if not cmd_tokens:
+            fail("provide a verification command after '--' (or pass --record-only --status ... --summary ...)")
+    return name, cmd_tokens, req_tree
 
 
 def load_receipts(ledger_dir):

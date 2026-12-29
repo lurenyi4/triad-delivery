@@ -31,6 +31,7 @@ from test_v24_observability import run_v24_observability_tests
 from test_v28_neon_loop import run_v28_neon_loop_tests
 from test_v3_qa import run_v3_qa_tests
 from test_v31_goal_first import run_v31_goal_first_tests
+from test_v32_ext_gate import run_v32_ext_gate_tests
 from test_win_compat import run_win_compat_tests
 
 
@@ -220,6 +221,7 @@ def run_e2e():
         run_v28_neon_loop_tests(triad_mod, tmp_root)
         run_v3_qa_tests(triad_mod, tmp_root)
         run_v31_goal_first_tests(tmp_root)
+        run_v32_ext_gate_tests(tmp_root)
 
         r_init = run([TRIAD, "init", repo, "smoke-v22", "--tier", "standard", "--json"], env={"TRIAD_LEDGER_FILE": ext_ledger_file})
         assert_eq(r_init.returncode, 0, f"triad init succeeds (stderr={r_init.stderr.strip()})")
@@ -403,9 +405,10 @@ def run_e2e():
         assert_eq(p_rst["SCOPE"], "full", "after Controlled Reset, prepare-cr defaults cleanly to full")
         assert_true(p_rst["RO_FP_BEFORE_FILE"].endswith("ro-fp-p1-r1.before"), "inherited batch=p1 propagated to ro-fp")
 
-        assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: skipped ro"]).returncode, 2, "triad commit blocks if verify-ro was not run on REVIEWED_TREE")
+        r_no_ro = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: skipped ro", "--skip-external-review", "--skip-reason", "offline e2e"])
+        assert_true(r_no_ro.returncode == 2 and "RO integrity has not been verified" in r_no_ro.stderr, "triad commit blocks if verify-ro was not run on REVIEWED_TREE")
         assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "verify-ro passes and locks ro_verified_tree")
-        c_real = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: v2.0 verified", "--json"])
+        c_real = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: v2.0 verified", "--skip-external-review", "--skip-reason", "offline e2e smoke", "--json"])
         assert_eq(c_real.returncode, 0, f"triad commit succeeds after verify-ro (stderr={c_real.stderr.strip()})")
         commit_sha = json.loads(c_real.stdout)["COMMIT_SHA"]
 
@@ -441,7 +444,7 @@ def run_e2e():
         assert_eq(run([TRIAD, "post-build", "--ledger", d3["LEDGER_DIR"], "--allow-no-verify"]).returncode, 0, "amend test post-build with --allow-no-verify")
         assert_eq(run([TRIAD, "prepare-cr", "--ledger", d3["LEDGER_DIR"], "--scope", "full"]).returncode, 0, "amend test prepare-cr with persisted allow_no_verify")
         assert_eq(run([TRIAD, "verify-ro", "--ledger", d3["LEDGER_DIR"]]).returncode, 0, "amend test verify-ro")
-        assert_eq(run([TRIAD, "commit", "--ledger", d3["LEDGER_DIR"], "-m", "first"]).returncode, 0, "amend test commit")
+        assert_eq(run([TRIAD, "commit", "--ledger", d3["LEDGER_DIR"], "-m", "first", "--skip-external-review", "--skip-reason", "offline e2e amend test"]).returncode, 0, "amend test commit")
         r_fake_v = run([TRIAD, "record-ledger", "--ledger", d3["LEDGER_DIR"], "--ledger-file", ext_ledger_file, "--verify-status", "VERIFIED"])
         assert_eq(r_fake_v.returncode, 2, "record-ledger rejects self-reported VERIFIED when tree has 0 receipts")
         assert_true("derives PENDING" in r_fake_v.stderr, "record-ledger stderr names derived PENDING mismatch")

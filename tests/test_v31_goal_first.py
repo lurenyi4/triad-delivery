@@ -365,8 +365,10 @@ def run_v31_cli_e2e_tests(tmp_root):
     onto_hf = p1["HANDOFF_ONTO"]
     orig_onto = open(onto_hf, encoding="utf-8").read()
     os.unlink(onto_hf)
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "deleted onto"]).returncode, 2, "commit revalidates and blocks deleted ontology handoff")
-    assert_eq(run([TRIAD, "next-gpt-cycle", "--ledger", ledger]).returncode, 2, "next-gpt-cycle revalidates and blocks deleted ontology handoff")
+    r_del_c = run([TRIAD, "commit", "--ledger", ledger, "-m", "deleted onto", "--skip-external-review", "--skip-reason", "offline goal test"])
+    assert_true(r_del_c.returncode == 2 and "handoff" in r_del_c.stderr.lower(), "commit revalidates and blocks deleted ontology handoff")
+    r_del_n = run([TRIAD, "next-gpt-cycle", "--ledger", ledger])
+    assert_true(r_del_n.returncode == 2 and "handoff" in r_del_n.stderr.lower(), "next-gpt-cycle revalidates and blocks deleted ontology handoff")
     open(onto_hf, "w", encoding="utf-8").write(orig_onto)
 
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--no-ontology", "--allow-nav-warn"]).returncode, 2, "prepare-cr rejects removed --no-ontology at CLI boundary")

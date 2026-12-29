@@ -152,7 +152,7 @@ def _test_v3_r2_hardening_e2e(tmp_root):
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["RO_VERIFIED_TREE"], "", "auto-derived live drift revokes RO_VERIFIED_TREE")
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write(v2_src)
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "verify-ro before final commit")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: qa-a resolved"]).returncode, 0, "commit succeeds after same-name qa-a resolution")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: qa-a resolved", "--skip-external-review", "--skip-reason", "offline qa hardening test"]).returncode, 0, "commit succeeds after same-name qa-a resolution")
     assert_eq(run([TRIAD, "cleanup", "--ledger", ledger, "--skip-ledger", "--bind-branch", "feat/v3-r3-ok"]).returncode, 0, "cleanup r2/r3 hardening worktree")
 
 

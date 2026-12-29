@@ -12,6 +12,7 @@ from .triad_compat import (
     platform_temp_parents,
     strip_trailing_sep,
 )
+from .triad_ext import enforce_external_review_gate
 from .triad_receipts import check_blocking_receipts
 from .triad_review import verify_unanchored_handoffs
 from .triad_state import (
@@ -25,17 +26,19 @@ from .triad_state import (
     emit_kv_or_json,
     enforce_frozen_ro,
     fail,
+    ledger_lock,
     load_state,
-    mutate_state,
     norm_rc,
     parse_kv_lines,
     path_inside,
     paths_overlap,
+    read_state_unlocked,
     require_bash,
     resolve_ledger,
     run_capture,
     run_git,
     samefile_safe,
+    write_state_unlocked,
 )
 
 
@@ -45,6 +48,8 @@ def cmd_commit(args):
     reviewed_tree = st.get("reviewed_tree", "")
     if not reviewed_tree:
         fail("REVIEWED_TREE is unset. Run Step 3 prepare-cr before committing.")
+    if st.get("commit_sha"):
+        fail("REVIEWED_TREE was already committed; refusing duplicate commit.")
     if not st.get("input_onto_dir"):
         fail("Fresh ONTOLOGY_AUDIT is required before committing (re-run prepare-cr).")
     if st.get("ro_verified_tree") != reviewed_tree:
@@ -64,46 +69,74 @@ def cmd_commit(args):
 
     if not (args.message or "").strip():
         fail("commit message must be non-empty")
+    skip_ext = bool(getattr(args, "skip_external_review", False))
+    skip_reason = getattr(args, "skip_reason", "")
+    ro_fp = st.get("ro_fp_before_file", "")
+    gen_before = st.get("pre_build_gen", 0)
+    enforce_external_review_gate(st, reviewed_tree, skip_external=skip_ext, skip_reason=skip_reason)
 
-    if args.dry_run:
-        emit_kv_or_json({
-            "DRY_RUN": True,
-            "WORKTREE_DIR": st["worktree_dir"],
-            "WORKTREE_BASE_SHA": st["worktree_base_sha"],
-            "REVIEWED_TREE": reviewed_tree,
-            "MESSAGE": args.message,
-        }, args.json)
-        return
+    with ledger_lock(ledger_dir):
+        cur_st = read_state_unlocked(ledger_dir)
+        if cur_st.get("commit_sha"):
+            fail("REVIEWED_TREE was already committed; refusing duplicate commit.")
+        if (
+            cur_st.get("reviewed_tree") != reviewed_tree
+            or cur_st.get("ro_verified_tree") != reviewed_tree
+            or cur_st.get("ro_fp_before_file", "") != ro_fp
+            or cur_st.get("tree_pre_build", "") != tree_pre
+            or cur_st.get("pre_build_gen", 0) != gen_before
+            or cur_st.get("input_onto_dir", "") != st.get("input_onto_dir", "")
+        ):
+            fail("review or RO state changed before commit; re-run verify-ro and retry.")
+        check_blocking_receipts(
+            ledger_dir,
+            tree_pre,
+            allow_no_verify=bool(tree_pre and cur_st.get("allow_no_verify_tree") == tree_pre),
+            e2e_policy=active_e2e_policy(cur_st, tree_pre),
+            stage="final",
+            pre_build_gen=gen_before,
+            qa_required=bool(cur_st.get("qa_required", False)),
+        )
+        gate_info = enforce_external_review_gate(cur_st, reviewed_tree, skip_external=skip_ext, skip_reason=skip_reason)
+        gate_val = gate_info if args.json else (f"skipped:{gate_info['skip_reason']}" if gate_info["skipped"] else f"cleared:{','.join(gate_info['cleared'])}")
+        if args.dry_run:
+            emit_kv_or_json({
+                "DRY_RUN": True,
+                "WORKTREE_DIR": cur_st["worktree_dir"],
+                "WORKTREE_BASE_SHA": cur_st["worktree_base_sha"],
+                "REVIEWED_TREE": reviewed_tree,
+                "MESSAGE": args.message,
+                "EXT_REVIEW_GATE": gate_val,
+            }, args.json)
+            return
 
-    res = run_capture(
-        [require_bash(), COMMIT_SH, "--msg-stdin", st["worktree_dir"], st["worktree_base_sha"], reviewed_tree],
-        env=clean_git_env(),
-        input_text=args.message,
-    )
-    if res.stdout:
-        sys.stderr.write(res.stdout)
-        sys.stderr.flush()
-    if res.returncode != 0:
-        rc = norm_rc(res.returncode)
-        ro_fp = st.get("ro_fp_before_file", "")
-        revoke = rc in (3, 4) or check_frozen_ro_live(st.get("worktree_dir", ""), ro_fp) != 0
-        if revoke:
-            def _revoke(s):
-                if s.get("reviewed_tree") == reviewed_tree:
-                    s["ro_verified_tree"] = ""
-            mutate_state(ledger_dir, _revoke)
-        sys.exit(rc)
+        res = run_capture(
+            [require_bash(), COMMIT_SH, "--msg-stdin", cur_st["worktree_dir"], cur_st["worktree_base_sha"], reviewed_tree],
+            env=clean_git_env(),
+            input_text=args.message,
+        )
+        if res.stdout:
+            sys.stderr.write(res.stdout)
+            sys.stderr.flush()
+        if res.returncode != 0:
+            rc = norm_rc(res.returncode)
+            revoke = rc in (3, 4) or check_frozen_ro_live(cur_st.get("worktree_dir", ""), ro_fp) != 0
+            if revoke and cur_st.get("reviewed_tree") == reviewed_tree:
+                cur_st["ro_verified_tree"] = ""
+                write_state_unlocked(ledger_dir, cur_st)
+            sys.exit(rc)
 
-    kv = parse_kv_lines(res.stdout)
-    commit_sha = kv.get("COMMIT_SHA", "")
-    if not commit_sha:
-        sha_res = run_git(st["worktree_dir"], ["rev-parse", "HEAD"])
-        if sha_res.returncode != 0 or not sha_res.stdout.strip():
-            fail("commit succeeded but failed to read HEAD SHA", code=3)
-        commit_sha = sha_res.stdout.strip()
+        kv = parse_kv_lines(res.stdout)
+        commit_sha = kv.get("COMMIT_SHA", "")
+        if not commit_sha:
+            sha_res = run_git(cur_st["worktree_dir"], ["rev-parse", "HEAD"])
+            if sha_res.returncode != 0 or not sha_res.stdout.strip():
+                fail("commit succeeded but failed to read HEAD SHA", code=3)
+            commit_sha = sha_res.stdout.strip()
+        cur_st["commit_sha"] = commit_sha
+        write_state_unlocked(ledger_dir, cur_st)
 
-    mutate_state(ledger_dir, lambda s: s.__setitem__("commit_sha", commit_sha))
-    emit_kv_or_json({"COMMIT_SHA": commit_sha, "REVIEWED_TREE": reviewed_tree}, args.json)
+    emit_kv_or_json({"COMMIT_SHA": commit_sha, "REVIEWED_TREE": reviewed_tree, "EXT_REVIEW_GATE": gate_val}, args.json)
 
 
 def list_registered_worktrees(repo_dir):

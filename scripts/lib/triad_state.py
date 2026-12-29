@@ -10,8 +10,8 @@ import sys
 import tempfile
 
 from .triad_compat import (
-    file_lock, find_bash, is_fs_root, is_link_or_reparse,
-    kill_process_group_or_proc, prepare_verify_cmd, resolve_executable, strip_trailing_sep,
+    file_lock, find_bash, is_link_or_reparse,
+    kill_process_group_or_proc, prepare_verify_cmd, strip_trailing_sep,
 )
 
 LIB_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -66,6 +66,42 @@ GIT_DROP_ENV_KEYS = {
 def fail(msg, code=2):
     sys.stderr.write(f"ERROR: {msg}\n")
     sys.exit(code)
+
+
+def adopted_ext_reviewers(st, tree):
+    """Return sorted reviewers who ever recorded ADOPTED for the exact given tree."""
+    if not tree:
+        return []
+    raw = st.get("ext_reviews")
+    if not isinstance(raw, list):
+        return []
+    return sorted({
+        e.get("reviewer", "")
+        for e in raw
+        if isinstance(e, dict) and e.get("tree") == tree and e.get("verdict") == "CHANGES_REQUIRED" and e.get("disposition") == "ADOPTED" and e.get("reviewer")
+    })
+
+
+def active_adopted_ext_reviewers(st, tree=None):
+    """Return sorted reviewers with unconsumed ADOPTED findings in the current ext_round."""
+    cur_ext = st.get("ext_round", 1)
+    raw = st.get("ext_reviews")
+    if not isinstance(raw, list):
+        return []
+    return sorted({
+        e.get("reviewer", "")
+        for e in raw
+        if isinstance(e, dict) and e.get("ext_round", 1) == cur_ext and (tree is None or e.get("tree") == tree) and e.get("verdict") == "CHANGES_REQUIRED" and e.get("disposition") == "ADOPTED" and e.get("reviewer")
+    })
+
+
+def require_no_active_adopted_ext(st, action):
+    adopted = active_adopted_ext_reviewers(st)
+    if adopted:
+        fail(
+            f"active ADOPTED external review finding(s) in ext_round {st.get('ext_round', 1)} ({', '.join(adopted)}); "
+            f"use 'scripts/triad next-gpt-cycle --ledger <LEDGER_DIR>' before running '{action}'."
+        )
 
 
 def norm_rc(rc):

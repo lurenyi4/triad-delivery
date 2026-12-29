@@ -1,9 +1,7 @@
 """Step 2 CLI commands: pre-build, verify (--repro), hygiene, post-build, and snapshot-pre-fix."""
 
-import datetime
 import json
 import os
-import re
 import shlex
 import signal
 import subprocess
@@ -11,8 +9,8 @@ import sys
 import time
 
 from .triad_receipts import (
-    check_blocking_receipts, invalidate_receipts_for_tree, load_receipts, receipt_kind,
-    save_receipts, validate_persistent_artifact,
+    check_blocking_receipts, invalidate_receipts_for_tree, load_receipts, make_receipt, receipt_kind,
+    repro_blocked, save_receipts, validate_persistent_artifact, validate_verify_args,
 )
 from .triad_state import (
     BUILD_AND_REVIEW_EPHEMERAL_KEYS, HARD_HYGIENE_TEST_SMELLS, HARD_HYGIENE_WEEDS, HYGIENE_PY, LIFECYCLE_SH,
@@ -20,8 +18,8 @@ from .triad_state import (
     allocate_post_build_paths, check_frozen_ro_live, check_pre_freeze_tree_drift, check_round_breaker,
     clean_git_env, cycle_prefix, emit_kv_or_json, enforce_frozen_ro, fail, is_link_or_reparse,
     kill_process_group_or_proc, ledger_lock, load_state, mutate_state, next_fresh_path, norm_rc, parse_kv_lines,
-    prepare_verify_cmd, read_state_unlocked, require_bash, resolve_e2e_policy, resolve_ledger,
-    revoke_ro_if_drifted_unlocked, run_capture, run_git, same_regular_files, validate_batch,
+    prepare_verify_cmd, read_state_unlocked, require_bash, require_no_active_adopted_ext, resolve_e2e_policy,
+    resolve_ledger, revoke_ro_if_drifted_unlocked, run_capture, run_git, same_regular_files, validate_batch,
     verify_pre_freeze_tree, write_state_unlocked,
 )
 
@@ -29,6 +27,7 @@ from .triad_state import (
 def cmd_pre_build(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
+    require_no_active_adopted_ext(st, "pre-build")
     rnd = args.round if args.round is not None else st["round"]
     if rnd < 1:
         fail("--round must be >= 1")
@@ -64,11 +63,10 @@ def cmd_pre_build(args):
         fail("stale PRE_FIX_TREE was already consumed in a prior round, and worktree changed. Run 'scripts/triad snapshot-pre-fix --ledger <LEDGER_DIR> --from-reviewed' to anchor fix-delta to the prior reviewed tree (or reset via 'pre-build --round 1 --batch <tag>').")
 
     def _upd(s):
-        s["round"] = rnd
-        s["batch"] = batch
+        require_no_active_adopted_ext(s, "pre-build")
+        s["round"], s["batch"] = rnd, batch
         advance_local_closing(s, rnd, args.local_closing, args.allow_after_breaker)
-        s["pre_build_gen"] = s.get("pre_build_gen", 0) + 1
-        s["tree_pre_build"] = tree_pre
+        s["pre_build_gen"], s["tree_pre_build"], s["verify_attempts"] = s.get("pre_build_gen", 0) + 1, tree_pre, {}
         s["last_reviewed_tree"] = s.get("reviewed_tree") or s.get("last_reviewed_tree") or ""
         for k in BUILD_AND_REVIEW_EPHEMERAL_KEYS:
             if k != "tree_pre_build":
@@ -78,8 +76,7 @@ def cmd_pre_build(args):
                 s[k] = ""
             if is_reset:
                 s["gpt_base_tree"] = ""
-            s["last_prepared_round"] = 0
-            s["local_closing_limit"] = MAX_LOCAL_AUTO_ROUNDS
+            s["last_prepared_round"], s["local_closing_limit"] = 0, MAX_LOCAL_AUTO_ROUNDS
 
     mutate_state(ledger_dir, _upd)
     emit_kv_or_json({"ROUND": rnd, "BATCH": batch, "TREE_PRE_BUILD": tree_pre, "PRE_BUILD_REPORT": report_path}, args.json)
@@ -131,28 +128,6 @@ def _run_verify_cmd(cmd_tokens, worktree_dir, log_path, timeout):
     return rc, dur, timed_out, "\n".join(raw_log.splitlines()[-40:])[-4096:]
 
 
-def _repro_blocked(st, receipts):
-    return bool(
-        st.get("verify_started") or st.get("prepared_rounds") or st.get("last_prepared_round", 0) > 0
-        or st.get("verified_tree") or st.get("commit_sha")
-        or any(isinstance(r, dict) and r.get("mode") != "repro" for r in receipts)
-    )
-
-
-def _make_receipt(name, mode, tree, rnd, status, exit_code, dur, cmd="", summary="", artifact="", tail="", kind=None, gen=None):
-    rec = {
-        "name": name, "mode": mode, "tree": tree, "round": rnd,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "status": status, "exit_code": exit_code, "duration_s": dur,
-        "command": cmd, "summary": summary, "artifact": artifact, "output_tail": tail,
-    }
-    if kind is not None:
-        rec["kind"] = kind
-    if gen is not None:
-        rec["pre_build_gen"] = gen
-    return rec
-
-
 def _unlink_quiet(path):
     try:
         os.unlink(path)
@@ -160,19 +135,46 @@ def _unlink_quiet(path):
         pass
 
 
-def _mark_verify_started(ledger_dir, tree_pre, gen_before):
+def _attempt_key(tree_pre, gen_before, kind, name):
+    return f"{tree_pre}:{gen_before}:{kind}:{name}"
+
+
+def _mark_verify_started(ledger_dir, tree_pre, gen_before, kind="", name=""):
     with ledger_lock(ledger_dir):
         cur_st = read_state_unlocked(ledger_dir)
+        if kind != "qa":
+            require_no_active_adopted_ext(cur_st, "verify")
         if cur_st.get("pre_build_gen", 0) != gen_before or cur_st.get("tree_pre_build") != tree_pre:
             fail(f"pre-build state changed before verification (gen {gen_before}->{cur_st.get('pre_build_gen', 0)}); re-run pre-build and verify.")
-        if not cur_st.get("verify_started"):
+        attempt_id = None
+        dirty = not cur_st.get("verify_started")
+        if dirty:
             cur_st["verify_started"] = True
+        if kind and name and kind != "qa":
+            attempt_id = int(cur_st.get("verify_attempt_seq", 0)) + 1
+            cur_st["verify_attempt_seq"] = attempt_id
+            attempts = dict(cur_st.get("verify_attempts") or {})
+            attempts[_attempt_key(tree_pre, gen_before, kind, name)] = attempt_id
+            cur_st["verify_attempts"] = attempts
+            dirty = True
+            items, changed = load_receipts(ledger_dir), False
+            for i, r in enumerate(items):
+                if r.get("tree") == tree_pre and r.get("pre_build_gen", 0) == gen_before and receipt_kind(r) == kind and r.get("name") == name and r.get("status") != "NOT_VERIFIED":
+                    items[i] = make_receipt(name, "command", tree_pre, cur_st["round"], "INCONCLUSIVE", -1, 0.0, summary="retry in progress / did not complete", kind=kind, gen=gen_before)
+                    changed = True
+            if changed:
+                save_receipts(ledger_dir, items)
+        if dirty:
             write_state_unlocked(ledger_dir, cur_st)
+        return attempt_id
 
 
-def _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, receipt, expected_ro_fp="", expected_ro_verified=None):
+def _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, receipt, expected_ro_fp="", expected_ro_verified=None, attempt_id=None):
     with ledger_lock(ledger_dir):
         cur_st = read_state_unlocked(ledger_dir)
+        kind = receipt_kind(receipt)
+        if kind != "qa":
+            require_no_active_adopted_ext(cur_st, "verify")
         if cur_st.get("pre_build_gen", 0) != gen_before or cur_st.get("tree_pre_build") != tree_pre:
             revoke_ro_if_drifted_unlocked(ledger_dir, cur_st)
             fail(f"pre-build state changed during verification (gen {gen_before}->{cur_st.get('pre_build_gen', 0)}); stale receipt discarded. Re-run pre-build and verify.")
@@ -181,11 +183,24 @@ def _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, recei
             fail("RO state changed during verification; stale receipt discarded. Re-run verify-ro and verify.")
         if expected_ro_verified is not None and cur_st.get("ro_verified_tree", "") != expected_ro_verified:
             fail("RO verification state changed during --qa verification; stale receipt discarded. Re-run verify-ro and verify --qa.")
-        kind, items = receipt_kind(receipt), load_receipts(ledger_dir)
+        dirty = False
+        if kind != "qa":
+            akey = _attempt_key(tree_pre, gen_before, kind, name)
+            attempts = dict(cur_st.get("verify_attempts") or {})
+            if attempt_id is not None:
+                latest = attempts.get(akey)
+                if latest != attempt_id:
+                    fail(f"superseded verification attempt for '{name}' (attempt {attempt_id} != latest {latest}); stale receipt discarded.")
+            else:
+                seq = int(cur_st.get("verify_attempt_seq", 0)) + 1
+                cur_st["verify_attempt_seq"] = seq
+                attempts[akey] = seq
+                cur_st["verify_attempts"] = attempts
+                dirty = True
+        items = load_receipts(ledger_dir)
         if kind != "qa":
             items = [r for r in items if not (r.get("tree") == tree_pre and r.get("pre_build_gen", 0) == gen_before and receipt_kind(r) == kind and r.get("name") == name)]
         items.append(receipt)
-        dirty = False
         if not cur_st.get("verify_started"):
             cur_st["verify_started"] = dirty = True
         if kind == "qa" and not cur_st.get("qa_required"):
@@ -193,41 +208,6 @@ def _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, recei
         if dirty:
             write_state_unlocked(ledger_dir, cur_st)
         save_receipts(ledger_dir, items)
-
-
-def _validate_verify_args(args, is_qa):
-    name = args.name.strip()
-    if not re.match(r"^[A-Za-z0-9_.-]+$", name):
-        fail(f"invalid --name (use alphanumeric/._- only): {name}")
-    cmd_tokens = list(args.cmd or [])
-    if cmd_tokens and cmd_tokens[0] == "--":
-        cmd_tokens = cmd_tokens[1:]
-    req_tree = (getattr(args, "tree", "") or "").strip()
-    if is_qa:
-        if args.repro or args.e2e:
-            fail("--qa cannot be combined with --repro or --e2e")
-        if not args.record_only or args.cmd:
-            fail("--qa requires --record-only (no command after '--'); invoke configured external QA skill/harness directly")
-        if not re.fullmatch(r"[0-9a-f]{40}", req_tree):
-            fail("--qa requires --tree <40-char REVIEWED_TREE> matching the tested frozen candidate")
-    elif req_tree:
-        fail("--tree is only valid with --qa")
-    if args.repro:
-        if args.record_only or args.status or args.e2e:
-            fail("--repro cannot be combined with --record-only, --status, or --e2e")
-        if not cmd_tokens:
-            fail("provide a failing reproduction command after '--' when using --repro")
-    elif args.record_only:
-        if not args.status:
-            fail("--record-only requires --status VERIFIED|INCONCLUSIVE|NOT_VERIFIED")
-        if not (args.summary or "").strip():
-            fail("--record-only requires non-empty --summary")
-    else:
-        if args.status == "VERIFIED":
-            fail("--status VERIFIED is automatic on rc=0; do not pass --status VERIFIED in command mode.")
-        if not cmd_tokens:
-            fail("provide a verification command after '--' (or pass --record-only --status ... --summary ...)")
-    return name, cmd_tokens, req_tree
 
 
 def _snapshot_live_tree(worktree_dir):
@@ -241,21 +221,21 @@ def cmd_verify(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
     is_qa = bool(getattr(args, "qa", False))
-    name, cmd_tokens, req_tree = _validate_verify_args(args, is_qa)
+    name, cmd_tokens, req_tree = validate_verify_args(args, is_qa)
     artifact = validate_persistent_artifact(args.artifact, ledger_dir, st) if args.artifact else ""
 
     if args.repro:
-        if _repro_blocked(st, load_receipts(ledger_dir)):
+        if repro_blocked(st, load_receipts(ledger_dir)):
             fail("--repro must run before target-build verification on a pre-fix tree (cannot record after verification or CR)")
         live_tree = _snapshot_live_tree(st["worktree_dir"])
         log_path = next_fresh_path(ledger_dir, f"repro-{name}", ".log")
         rc, dur, timed_out, tail_text = _run_verify_cmd(cmd_tokens, st["worktree_dir"], log_path, args.timeout)
         status = "INCONCLUSIVE" if timed_out else ("REPRO_NOT_REPRODUCED" if rc == 0 else "REPRO_CONFIRMED")
-        receipt = _make_receipt(name, "repro", live_tree, st["round"], status, rc, dur, cmd=" ".join(shlex.quote(t) for t in cmd_tokens), summary=(args.summary or "").strip(), artifact=artifact, tail=tail_text)
+        receipt = make_receipt(name, "repro", live_tree, st["round"], status, rc, dur, cmd=" ".join(shlex.quote(t) for t in cmd_tokens), summary=(args.summary or "").strip(), artifact=artifact, tail=tail_text)
         with ledger_lock(ledger_dir):
             cur_st = read_state_unlocked(ledger_dir)
             cur_items = load_receipts(ledger_dir)
-            if _repro_blocked(cur_st, cur_items):
+            if repro_blocked(cur_st, cur_items):
                 fail("--repro must run before target-build verification on a pre-fix tree (cannot record after verification or CR)")
             items = [r for r in cur_items if not (r.get("mode") == "repro" and r.get("name") == name)]
             items.append(receipt)
@@ -267,12 +247,12 @@ def cmd_verify(args):
             fail(f"repro '{name}' exited 0 (failure was not reproduced)")
         return
 
-    tree_pre = st.get("tree_pre_build", "")
-    gen_before = st.get("pre_build_gen", 0)
+    tree_pre, gen_before = st.get("tree_pre_build", ""), st.get("pre_build_gen", 0)
+    if not is_qa:
+        require_no_active_adopted_ext(st, "verify")
     if not tree_pre:
         fail("TREE_PRE_BUILD is unset. Run 'scripts/triad pre-build --ledger <LEDGER_DIR>' first.")
-    ro_fp = st.get("ro_fp_before_file", "")
-    reviewed_tree = st.get("reviewed_tree", "")
+    ro_fp, reviewed_tree = st.get("ro_fp_before_file", ""), st.get("reviewed_tree", "")
     if is_qa and (not ro_fp or not reviewed_tree or reviewed_tree != tree_pre):
         fail("--qa requires a frozen post-CR tree (run 'prepare-cr' and 'verify-ro' before Step 4 external QA).")
     if is_qa and req_tree != reviewed_tree:
@@ -288,7 +268,7 @@ def cmd_verify(args):
 
     kind = "qa" if is_qa else ("e2e" if getattr(args, "e2e", False) else "check")
     if args.record_only:
-        receipt = _make_receipt(
+        receipt = make_receipt(
             name, "record-only", tree_pre, st["round"], args.status,
             0 if args.status == "VERIFIED" else 1, 0.0,
             summary=args.summary.strip(), artifact=artifact, kind=kind, gen=gen_before,
@@ -306,7 +286,7 @@ def cmd_verify(args):
     rnd = st["round"]
     b_pfx = cycle_prefix(st.get("batch", ""), st.get("ext_round", 1))
     log_path = next_fresh_path(ledger_dir, f"verify-{name}{b_pfx}-r{rnd}", ".log")
-    _mark_verify_started(ledger_dir, tree_pre, gen_before)
+    attempt_id = _mark_verify_started(ledger_dir, tree_pre, gen_before, kind=kind, name=name)
     rc, dur, timed_out, tail_text = _run_verify_cmd(cmd_tokens, st["worktree_dir"], log_path, args.timeout)
     drift_err = ""
     if ro_fp:
@@ -320,18 +300,11 @@ def cmd_verify(args):
     else:
         status = "INCONCLUSIVE" if timed_out else ("NOT_VERIFIED" if rc != 0 else (args.status or "VERIFIED"))
         summary = (args.summary or "").strip()
-    receipt = _make_receipt(
-        name, "command", tree_pre, rnd, status, rc, dur,
-        cmd=" ".join(shlex.quote(t) for t in cmd_tokens), summary=summary,
-        artifact=artifact, tail=tail_text, kind=kind, gen=gen_before,
-    )
-    _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, receipt, expected_ro_fp=ro_fp)
+    receipt = make_receipt(name, "command", tree_pre, rnd, status, rc, dur, cmd=" ".join(shlex.quote(t) for t in cmd_tokens), summary=summary, artifact=artifact, tail=tail_text, kind=kind, gen=gen_before)
+    _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, receipt, expected_ro_fp=ro_fp, attempt_id=attempt_id)
     if drift_err:
         fail(f"{drift_err}; receipt recorded as INCONCLUSIVE. Clean/restore worktree and re-run pre-build and verify.")
-    out = {
-        "VERIFY_NAME": name, "VERIFY_KIND": kind, "VERIFY_STATUS": status,
-        "EXIT_CODE": rc, "DURATION_S": dur, "LOG_FILE": log_path, "TREE": tree_pre,
-    }
+    out = {"VERIFY_NAME": name, "VERIFY_KIND": kind, "VERIFY_STATUS": status, "EXIT_CODE": rc, "DURATION_S": dur, "LOG_FILE": log_path, "TREE": tree_pre}
     if ro_fp:
         out["RO_INTEGRITY"] = "OK"
     emit_kv_or_json(out, args.json)
@@ -390,6 +363,9 @@ def run_hygiene_gate(wt, base_sha, ledger_dir, max_lines=500, allow_hygiene_warn
 
 
 def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, allow_no_verify=False, e2e_policy="local_e2e", scan_workspace_nav=False, allow_nav_warn=False):
+    if st.get("commit_sha"):
+        fail("REVIEWED_TREE was already committed; refusing post-build on a committed ledger.")
+    require_no_active_adopted_ext(st, "post-build")
     if e2e_policy not in ("local_e2e", "deferred_qa", "waived"):
         fail(f"invalid e2e_policy: {e2e_policy}")
     tree_pre, gen_before = st.get("tree_pre_build", ""), st.get("pre_build_gen", 0)
@@ -419,15 +395,16 @@ def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, 
 
         with ledger_lock(ledger_dir):
             cur_st = read_state_unlocked(ledger_dir)
+            if cur_st.get("commit_sha"):
+                fail("REVIEWED_TREE was already committed; refusing post-build on a committed ledger.")
+            require_no_active_adopted_ext(cur_st, "post-build")
             if cur_st.get("pre_build_gen", 0) != gen_before or cur_st.get("tree_pre_build") != tree_pre or cur_st.get("ro_fp_before_file", "") != ro_fp_before or cur_st.get("verified_fp_file", "") != vfp_before:
                 fail(f"pre-build or RO state changed during post-build (gen {gen_before}->{cur_st.get('pre_build_gen', 0)}); stale fingerprint discarded. Re-run post-build.")
             cur_receipts = check_blocking_receipts(ledger_dir, tree_pre, allow_no_verify=allow_no_verify, e2e_policy=e2e_policy, stage="pre_cr", pre_build_gen=gen_before)
             cur_st.update({
                 "verified_fp_file": vfp_path, "verified_tree": vtree, "verify_started": True,
-                "allow_no_verify_tree": tree_pre if allow_no_verify else "",
-                "e2e_policy": e2e_policy, "e2e_policy_tree": tree_pre,
-                "allow_no_e2e_tree": tree_pre if e2e_policy == "waived" else "",
-                "last_reviewed_tree": cur_st.get("reviewed_tree") or cur_st.get("last_reviewed_tree") or "",
+                "allow_no_verify_tree": tree_pre if allow_no_verify else "", "e2e_policy": e2e_policy, "e2e_policy_tree": tree_pre,
+                "allow_no_e2e_tree": tree_pre if e2e_policy == "waived" else "", "last_reviewed_tree": cur_st.get("reviewed_tree") or cur_st.get("last_reviewed_tree") or "",
             })
             if e2e_policy == "deferred_qa":
                 cur_st["qa_required"] = True
@@ -457,6 +434,9 @@ def cmd_post_build(args):
 def cmd_snapshot_pre_fix(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
+    if st.get("commit_sha"):
+        fail("REVIEWED_TREE was already committed; refusing snapshot-pre-fix on a committed ledger.")
+    require_no_active_adopted_ext(st, "snapshot-pre-fix")
     last_prep = st.get("last_prepared_round", 0)
     next_rnd = args.round if args.round is not None else (max(st["round"], last_prep) + 1 if st["round"] <= last_prep else st["round"])
     if next_rnd < 1:
@@ -483,6 +463,9 @@ def cmd_snapshot_pre_fix(args):
             fail(f"worktree already mutated after prior prepare-cr ({pre_fix[:12]} != REVIEWED_TREE {reviewed_tree[:12]}); snapshotting live tree would hide your repair edits from fix-delta.patch. Pass --from-reviewed to anchor PRE_FIX_TREE to the prior REVIEWED_TREE.")
 
     def _upd(s):
+        if s.get("commit_sha"):
+            fail("REVIEWED_TREE was already committed; refusing snapshot-pre-fix on a committed ledger.")
+        require_no_active_adopted_ext(s, "snapshot-pre-fix")
         advancing = next_rnd > s["round"]
         s.update({"pre_fix_tree": pre_fix, "pre_fix_consumed_tree": "", "round": next_rnd})
         advance_local_closing(s, next_rnd, args.local_closing, args.allow_after_breaker)

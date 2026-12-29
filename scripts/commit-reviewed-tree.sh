@@ -134,7 +134,7 @@ else
 fi
 
 COMMITTED_TREE="$(git -C "$WT" rev-parse 'HEAD^{tree}')"
-POST_WT_TREE="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" tree "$WT")"
+POST_WT_TREE="$("$PYTHON_BIN" -B "$SNAPSHOT_PY" tree "$WT" || true)"
 if [ "$COMMITTED_TREE" != "$REVIEWED_TREE" ] || [ "$POST_WT_TREE" != "$REVIEWED_TREE" ]; then
   RESTORE_IDX_ON_FAIL=0
   safe_stderr "WARN: post-commit HEAD^{tree} ($COMMITTED_TREE) or worktree ($POST_WT_TREE) != REVIEWED_TREE ($REVIEWED_TREE) (likely pre-commit hook mutation)"

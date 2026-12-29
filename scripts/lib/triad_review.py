@@ -8,11 +8,11 @@ from . import anti_anchor, handoffs
 from .triad_compat import is_link_or_reparse, strip_trailing_sep
 from .triad_receipts import check_blocking_receipts, receipt_kind, repro_receipts, write_sanitized_evidence
 from .triad_state import (
-    BUILD_AND_REVIEW_EPHEMERAL_KEYS, LIFECYCLE_SH, MAX_AUTO_ROUNDS, MAX_LOCAL_AUTO_ROUNDS, active_e2e_policy, append_unique,
-    check_frozen_ro_live, clean_git_env, cycle_prefix, cycle_tag, emit_kv_or_json, enforce_frozen_ro,
-    fail, ledger_lock, load_state, make_isolated_temp_dir, make_round_key, norm_rc, parse_kv_lines,
-    paths_overlap, read_state_unlocked, require_bash, reserve_fresh_path, resolve_e2e_policy, resolve_ledger,
-    run_capture, run_git, write_state_unlocked,
+    BUILD_AND_REVIEW_EPHEMERAL_KEYS, LIFECYCLE_SH, MAX_AUTO_ROUNDS, MAX_LOCAL_AUTO_ROUNDS, active_adopted_ext_reviewers,
+    active_e2e_policy, append_unique, check_frozen_ro_live, clean_git_env, cycle_prefix, cycle_tag,
+    emit_kv_or_json, enforce_frozen_ro, fail, ledger_lock, load_state, make_isolated_temp_dir, make_round_key,
+    norm_rc, parse_kv_lines, paths_overlap, read_state_unlocked, require_bash, require_no_active_adopted_ext,
+    reserve_fresh_path, resolve_e2e_policy, resolve_ledger, run_capture, run_git, write_state_unlocked,
 )
 from .triad_verify import execute_post_build, run_hygiene_gate
 
@@ -80,6 +80,7 @@ def _review_mode(scope):
 def cmd_prepare_cr(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
+    require_no_active_adopted_ext(st, "prepare-cr")
     tree_pre = st.get("tree_pre_build", "")
     if not tree_pre:
         fail("TREE_PRE_BUILD is unset. Run 'scripts/triad pre-build --ledger <LEDGER_DIR>' first.")
@@ -226,6 +227,7 @@ def cmd_prepare_cr(args):
 
         with ledger_lock(ledger_dir):
             cur_st = read_state_unlocked(ledger_dir)
+            require_no_active_adopted_ext(cur_st, "prepare-cr")
             if (
                 cur_st.get("pre_build_gen", 0) != gen_before
                 or cur_st.get("tree_pre_build") != tree_pre
@@ -406,9 +408,16 @@ def cmd_next_gpt_cycle(args):
         fail("REVIEWED_TREE is unset. Complete Neon internal review (prepare-cr + verify-ro) before starting a GPT repair cycle.")
     if not st.get("input_onto_dir"):
         fail("Fresh ONTOLOGY_AUDIT is required before next-gpt-cycle (re-run prepare-cr).")
-    if st.get("ro_verified_tree") != reviewed_tree:
-        fail("RO integrity has not been verified for REVIEWED_TREE. Run 'scripts/triad verify-ro --ledger <LEDGER_DIR>' first.")
-    verify_unanchored_handoffs(ledger_dir, st)
+    has_adopted = bool(active_adopted_ext_reviewers(st, tree=reviewed_tree))
+    if not (args.from_reviewed and has_adopted):
+        if st.get("ro_verified_tree") != reviewed_tree:
+            fail("RO integrity has not been verified for REVIEWED_TREE. Run 'scripts/triad verify-ro --ledger <LEDGER_DIR>' first.")
+        verify_unanchored_handoffs(ledger_dir, st)
+    if not has_adopted:
+        fail(
+            "next-gpt-cycle requires an ADOPTED external review on REVIEWED_TREE in the current ext_round; "
+            "run 'scripts/triad record-ext-review --ledger <LEDGER_DIR> --tree <REVIEWED_TREE> --reviewer <name> --verdict CHANGES_REQUIRED --disposition ADOPTED --reason \"<reason>\"' first."
+        )
 
     wt = st["worktree_dir"]
     if args.from_reviewed:
@@ -435,8 +444,9 @@ def cmd_next_gpt_cycle(args):
         if (
             cur_st.get("ext_round", 1) != cur_ext
             or cur_st.get("reviewed_tree") != reviewed_tree
-            or cur_st.get("ro_verified_tree") != reviewed_tree
+            or (not args.from_reviewed and cur_st.get("ro_verified_tree") != reviewed_tree)
             or cur_st.get("input_onto_dir") != st.get("input_onto_dir")
+            or not active_adopted_ext_reviewers(cur_st, tree=reviewed_tree)
         ):
             fail("review state changed during next-gpt-cycle; retry.")
         cur_st["ext_round"] = next_ext
