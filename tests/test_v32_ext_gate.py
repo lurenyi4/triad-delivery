@@ -406,7 +406,90 @@ def _test_sha256_tree_binding(tmp_root):
     assert_eq(run([TRIAD, "cleanup", "--ledger", ledger, "--skip-ledger", "--bind-branch", "feat/v32-sha256"]).returncode, 0, "cleanup sha256 worktree")
 
 
+def _test_drift_invalidation_and_path_shadow_guards(tmp_root):
+    scripts_dir = os.path.dirname(TRIAD)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from lib import triad_compat as _tc, triad_receipts as _tr, triad_state as _ts, triad_verify as _tv
+
+    ld = os.path.join(tmp_root, "v32-drift-guard-ledger")
+    os.makedirs(ld, exist_ok=True)
+    tree_sha = "a" * 40
+    base_state = {
+        "version": 1, "tree_pre_build": tree_sha, "pre_build_gen": 2,
+        "reviewed_tree": tree_sha, "ro_fp_before_file": "/tmp/ro-fp-cur",
+        "verified_fp_file": "/tmp/vfp-cur", "input_onto_dir": "/tmp/onto-cur",
+        "ext_round": 1, "ext_reviews": [], "commit_sha": "",
+    }
+    base_rcpt = [{"name": "core-e2e", "kind": "e2e", "tree": tree_sha, "pre_build_gen": 2, "status": "VERIFIED"}]
+
+    def _seed(overrides):
+        st = dict(base_state, **overrides)
+        open(os.path.join(ld, "state.json"), "w", encoding="utf-8").write(json.dumps(st))
+        _tr.save_receipts(ld, list(base_rcpt))
+
+    _seed({"commit_sha": "b" * 40})
+    _tv._invalidate_post_build_drift(ld, tree_sha, 2, ro_fp_before="/tmp/ro-fp-cur", vfp_before="/tmp/vfp-cur")
+    st_c = _ts.load_state(ld)
+    assert_eq((st_c["pre_build_gen"], st_c["input_onto_dir"], len(_tr.load_receipts(ld))), (2, "/tmp/onto-cur", 1), "drift invalidation preserves committed ledger state and receipts")
+
+    _seed({"ext_reviews": [{"reviewer": "codex", "tree": tree_sha, "ext_round": 1, "verdict": "CHANGES_REQUIRED", "disposition": "ADOPTED"}]})
+    _tv._invalidate_post_build_drift(ld, tree_sha, 2, ro_fp_before="/tmp/ro-fp-cur", vfp_before="/tmp/vfp-cur")
+    st_a = _ts.load_state(ld)
+    assert_eq((st_a["pre_build_gen"], st_a["input_onto_dir"], len(_tr.load_receipts(ld))), (2, "/tmp/onto-cur", 1), "drift invalidation preserves active ADOPTED state without deadlocking next-gpt-cycle")
+
+    _seed({"ro_fp_before_file": "", "verified_fp_file": "", "worktree_dir": ld, "worktree_base_sha": tree_sha, "allowed_files_file": os.path.join(ld, "allow"), "round": 1, "batch": ""})
+    orig_rc = _tv.run_capture
+    def _race_commit(*_a, **_kw):
+        _ts.mutate_state(ld, lambda s: s.__setitem__("commit_sha", "c" * 40))
+        return subprocess.CompletedProcess([], 2, "", "")
+    _tv.run_capture = _race_commit
+    try:
+        try:
+            _tv.execute_post_build(ld, _ts.load_state(ld))
+            raise AssertionError("FAIL: raced execute_post_build should exit 2")
+        except SystemExit as exc:
+            assert_eq(exc.code, 2, "raced execute_post_build exits 2 on failed post-build")
+    finally:
+        _tv.run_capture = orig_rc
+    st_r = _ts.load_state(ld)
+    assert_eq((st_r["commit_sha"], st_r["pre_build_gen"], st_r["input_onto_dir"], len(_tr.load_receipts(ld))), ("c" * 40, 2, "/tmp/onto-cur", 1), "raced execute_post_build leaves concurrent commit state and receipts intact")
+
+    _seed({})
+    _tv._invalidate_post_build_drift(ld, tree_sha, 2, ro_fp_before="/tmp/ro-fp-stale", vfp_before="/tmp/vfp-cur")
+    _tv._invalidate_post_build_drift(ld, tree_sha, 2, ro_fp_before="/tmp/ro-fp-cur", vfp_before="/tmp/vfp-stale")
+    st_s = _ts.load_state(ld)
+    assert_eq((st_s["pre_build_gen"], st_s["ro_fp_before_file"], len(_tr.load_receipts(ld))), (2, "/tmp/ro-fp-cur", 1), "drift invalidation ignores stale ro_fp/vfp identities")
+
+    _tv._invalidate_post_build_drift(ld, tree_sha, 2, ro_fp_before="/tmp/ro-fp-cur", vfp_before="/tmp/vfp-cur")
+    st_d = _ts.load_state(ld)
+    assert_eq((st_d["pre_build_gen"], st_d["ro_fp_before_file"], st_d["input_onto_dir"], st_d["reviewed_tree"]), (3, "", "", tree_sha), "matching live drift invalidates ephemeral keys while preserving reviewed_tree")
+    assert_eq(_tr.load_receipts(ld), [], "matching live drift clears stale pre-build receipts")
+
+    sh_root = os.path.join(tmp_root, "v32-path-shadow")
+    wt_d, bin_d = os.path.join(sh_root, "wt"), os.path.join(sh_root, "bin")
+    os.makedirs(wt_d, exist_ok=True)
+    os.makedirs(bin_d, exist_ok=True)
+    wt_tool, bin_tool = os.path.join(wt_d, "tool.CMD"), os.path.join(bin_d, "tool.CMD")
+    wt_only = os.path.join(wt_d, "only_local.CMD")
+    for fp in (wt_tool, bin_tool, wt_only):
+        open(fp, "w", encoding="utf-8", newline="\r\n").write("@exit /b 0\n")
+    path_val = bin_d if os.name == "nt" else os.path.relpath(bin_d, wt_d)
+    old_win = _tc.IS_WIN
+    _tc.IS_WIN = True
+    try:
+        hit_path = _tc.resolve_executable("tool", env={"PATH": path_val}, cwd=wt_d)
+        hit_rel = _tc.resolve_executable("./tool", env={"PATH": path_val}, cwd=wt_d)
+        hit_local = _tc.resolve_executable("only_local", env={"PATH": path_val}, cwd=wt_d)
+        assert_true(os.path.samefile(hit_path, bin_tool) and os.path.basename(hit_path) == "tool.CMD", "resolve_executable prioritizes PATH over worktree shadow .CMD")
+        assert_true(os.path.samefile(hit_rel, wt_tool) and os.path.basename(hit_rel) == "tool.CMD", "resolve_executable allows explicit ./tool to invoke worktree .CMD")
+        assert_true(os.path.samefile(hit_local, wt_only) and os.path.basename(hit_local) == "only_local.CMD", "resolve_executable falls back to worktree cwd when bare command is absent from PATH")
+    finally:
+        _tc.IS_WIN = old_win
+
+
 def run_v32_ext_gate_tests(tmp_root):
     _test_ext_review_commit_gate(tmp_root)
     _test_verify_retry_and_bom_and_hook_rollback(tmp_root)
     _test_sha256_tree_binding(tmp_root)
+    _test_drift_invalidation_and_path_shadow_guards(tmp_root)

@@ -70,17 +70,18 @@ def resolve_executable(cmd0, env=None, cwd=None):
         if hit:
             return hit
         raise FileNotFoundError(errno.ENOENT, f"executable not found: {target}", target)
-    dirs = [os.path.abspath(cwd)] if cwd else []
+    dirs = []
     for raw_d in _env_ci_get(cur_env, "PATH", "").split(os.pathsep):
         d = raw_d.strip().strip('"')
-        if not d or _is_win_unqualified(d):
-            continue
-        dirs.append(os.path.abspath(d if _is_win_abs(d) else (os.path.join(cwd, d) if cwd else d)))
+        if d and not _is_win_unqualified(d):
+            dirs.append(os.path.abspath(d if _is_win_abs(d) else (os.path.join(cwd, d) if cwd else d)))
+    if cwd:
+        dirs.append(os.path.abspath(cwd))
     for pdir in dirs:
         hit = _match_pathext(os.path.join(pdir, cmd0), pathext)
         if hit:
             return os.path.abspath(hit)
-    raise FileNotFoundError(errno.ENOENT, f"executable not found in worktree or PATH: {cmd0}", cmd0)
+    raise FileNotFoundError(errno.ENOENT, f"executable not found in PATH or worktree: {cmd0}", cmd0)
 
 
 _WIN_BATCH_META = frozenset('&|<>^%!"\r\n\x00')

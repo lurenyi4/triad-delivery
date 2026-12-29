@@ -14,7 +14,7 @@ from .triad_receipts import (
 )
 from .triad_state import (
     BUILD_AND_REVIEW_EPHEMERAL_KEYS, HARD_HYGIENE_TEST_SMELLS, HARD_HYGIENE_WEEDS, HYGIENE_PY, LIFECYCLE_SH,
-    MAX_LOCAL_AUTO_ROUNDS, REVIEW_EPHEMERAL_KEYS, SNAPSHOT_PY, active_e2e_policy, advance_local_closing,
+    MAX_LOCAL_AUTO_ROUNDS, REVIEW_EPHEMERAL_KEYS, SNAPSHOT_PY, active_adopted_ext_reviewers, active_e2e_policy, advance_local_closing,
     allocate_post_build_paths, check_frozen_ro_live, check_pre_freeze_tree_drift, check_round_breaker,
     clean_git_env, cycle_prefix, emit_kv_or_json, enforce_frozen_ro, fail, is_link_or_reparse,
     kill_process_group_or_proc, ledger_lock, load_state, mutate_state, next_fresh_path, norm_rc, parse_kv_lines,
@@ -320,9 +320,13 @@ def cmd_hygiene(args):
     sys.exit(norm_rc(subprocess.run(cmd, env=clean_git_env()).returncode))
 
 
-def _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before):
+def _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before, ro_fp_before, vfp_before):
     with ledger_lock(ledger_dir):
         cur_st = read_state_unlocked(ledger_dir)
+        if cur_st.get("commit_sha") or active_adopted_ext_reviewers(cur_st):
+            return
+        if cur_st.get("ro_fp_before_file", "") != ro_fp_before or cur_st.get("verified_fp_file", "") != vfp_before:
+            return
         if cur_st.get("pre_build_gen", 0) == gen_before and cur_st.get("tree_pre_build") == tree_pre:
             invalidate_receipts_for_tree(ledger_dir, tree_pre, pre_build_gen=gen_before)
             cur_st["pre_build_gen"] = gen_before + 1
@@ -376,7 +380,7 @@ def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, 
 
     cur_receipts = check_blocking_receipts(ledger_dir, tree_pre, allow_no_verify=allow_no_verify, e2e_policy=e2e_policy, stage="pre_cr", pre_build_gen=gen_before)
     if base_fp and check_frozen_ro_live(st["worktree_dir"], base_fp) != 0:
-        _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before)
+        _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before, ro_fp_before=ro_fp_before, vfp_before=vfp_before)
         fail("worktree drifted from locked fingerprint (RO_FP_BEFORE_FILE/VERIFIED_FP_FILE; branch/index/files changed); refusing to adopt drifted baseline. Restore/fix worktree and start a new round via 'snapshot-pre-fix --from-reviewed' (or 'pre-build --round 1 --batch <tag>').")
     rnd = st["round"]
     b_pfx = cycle_prefix(st.get("batch", ""), st.get("ext_round", 1))
@@ -385,10 +389,10 @@ def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, 
     try:
         res = run_capture([require_bash(), LIFECYCLE_SH, "post-build", st["worktree_dir"], st["worktree_base_sha"], st["allowed_files_file"], report_path, tree_pre, vfp_path], env=clean_git_env())
         if res.returncode != 0:
-            _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before)
+            _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before, ro_fp_before=ro_fp_before, vfp_before=vfp_before)
             sys.exit(norm_rc(res.returncode))
         if base_fp and not same_regular_files(vfp_path, base_fp):
-            _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before)
+            _invalidate_post_build_drift(ledger_dir, tree_pre, gen_before, ro_fp_before=ro_fp_before, vfp_before=vfp_before)
             fail("worktree drifted during post-build (branch/index/files changed); refusing to adopt drifted baseline.")
         vtree = parse_kv_lines(res.stdout).get("VERIFIED_TREE", "")
         hyg = run_hygiene_gate(st["worktree_dir"], st["master_base_sha"], ledger_dir, max_lines=max_lines, allow_hygiene_warn=allow_hygiene_warn, scan_workspace_nav=scan_workspace_nav, allow_nav_warn=allow_nav_warn)
