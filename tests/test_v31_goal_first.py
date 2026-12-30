@@ -285,6 +285,64 @@ def run_v31_unit_tests(tmp_root):
         assert_true(any("missing required sections" in e for e in hf_mod.scan_handoff(p_trunc_ext, "external_goal", worktree_dir=fake_wt)), "scan_handoff(external_goal) rejects heading-only truncated handoff")
         assert_true(any("missing required sections" in e for e in hf_mod.scan_handoff(p_trunc_onto, "ontology", worktree_dir=fake_wt)), "scan_handoff(ontology) rejects heading-only truncated handoff")
 
+        bs_clean = hf_mod.render_brainstorm_handoff(fake_wt, "Target goal", repo_mode="brownfield")
+        cb_raw = open(os.path.join(os.path.dirname(SCRIPTS), "references", "circuit-breaker.md"), encoding="utf-8").read()
+        cb_hdr = "### `GLOBAL_REFRAME_DIAGNOSIS` Template"
+        assert_true(cb_hdr in cb_raw, "circuit-breaker.md defines GLOBAL_REFRAME_DIAGNOSIS template section")
+        cb_sec = cb_raw.split(cb_hdr, 1)[1]
+        assert_true("```markdown\n" in cb_sec and "\n```" in cb_sec.split("```markdown\n", 1)[1], "GLOBAL_REFRAME_DIAGNOSIS template is enclosed in fenced markdown block")
+        reframe_tpl = cb_sec.split("```markdown\n", 1)[1].split("\n```", 1)[0]
+        assert_true("(GLOBAL_REFRAME_DIAGNOSIS)" in reframe_tpl and "GLOBAL_REFRAME_RECOMMENDED" in reframe_tpl and "LOCAL_CLOSING_ONLY" in reframe_tpl, "GLOBAL_REFRAME_DIAGNOSIS fenced block preserves heading and verdict tokens")
+        spoof_goal = " ".join(aa_mod.FP_REQUIRED_SEQUENCE)
+        fp_templates = (
+            ("ontology", hf_mod.render_ontology_handoff(fake_wt, "Target goal", repo_mode="brownfield"), hf_mod.render_ontology_handoff(fake_wt, spoof_goal, repo_mode="brownfield")),
+            ("external_goal", hf_mod.render_external_goal_handoff(fake_wt, "Target goal", repo_mode="brownfield"), hf_mod.render_external_goal_handoff(fake_wt, spoof_goal, repo_mode="brownfield")),
+            ("brainstorm", bs_clean, hf_mod.render_brainstorm_handoff(fake_wt, spoof_goal, repo_mode="brownfield")),
+            ("global_reframe", reframe_tpl, ""),
+        )
+        assert_eq(len(fp_templates), 4, "fp_templates non-empty")
+        assert_eq(len(aa_mod.FP_REQUIRED_SEQUENCE), 7, "FP_REQUIRED_SEQUENCE enforces all 7 ordered tokens")
+        for fp_name, fp_txt, fp_spoof in fp_templates:
+            assert_eq(
+                aa_mod.missing_first_principles_sequence(fp_txt),
+                [],
+                f"{fp_name} template contains all substantive first-principles and trade-off actions in sequence",
+            )
+            if fp_name == "global_reframe":
+                for tok in aa_mod.FP_REQUIRED_SEQUENCE:
+                    assert_true(
+                        bool(aa_mod.missing_first_principles_sequence(fp_txt.replace(tok, "omitted"))),
+                        f"global_reframe sequence validator catches removed {tok!r}",
+                    )
+                swapped_rf = fp_txt.replace("declared Repo Mode above", "omitted").replace("First-Principles Project Re-Imagination", "declared Repo Mode above First-Principles Project Re-Imagination", 1)
+                assert_true(
+                    aa_mod.missing_first_principles_sequence(swapped_rf) == ["out-of-order:declared Repo Mode above"],
+                    "global_reframe sequence validator rejects trade-off moved before first-principles clause",
+                )
+            else:
+                p_fp = os.path.join(td, f"fp-{fp_name}.md")
+                open(p_fp, "w", encoding="utf-8").write(fp_txt)
+                assert_eq(hf_mod.scan_handoff(p_fp, fp_name, ledger_dir=fake_ledger, worktree_dir=fake_wt), [], f"scan_handoff({fp_name}) passes with ordered first-principles and trade-off clauses")
+                for tok in aa_mod.FP_REQUIRED_SEQUENCE:
+                    open(p_fp, "w", encoding="utf-8").write(fp_txt.replace(tok, "omitted"))
+                    assert_true(
+                        any("missing required sections" in e and tok in e for e in hf_mod.scan_handoff(p_fp, fp_name, ledger_dir=fake_ledger, worktree_dir=fake_wt)),
+                        f"scan_handoff({fp_name}) blocks removal of substantive token {tok!r} even when heading stays",
+                    )
+                head_sp, sep_sp, tail_sp = fp_spoof.rpartition("First-Principles Project Re-Imagination")
+                assert_true(bool(sep_sp), f"{fp_name} spoof fixture retains template clause")
+                open(p_fp, "w", encoding="utf-8").write(head_sp + tail_sp.replace("delete/ablate", "keep"))
+                assert_true(
+                    any("missing required sections" in e and "First-Principles Project Re-Imagination" in e for e in hf_mod.scan_handoff(p_fp, fp_name, ledger_dir=fake_ledger, worktree_dir=fake_wt)),
+                    f"scan_handoff({fp_name}) prevents --goal slot from spoofing deleted template clauses",
+                )
+                ooo_txt = fp_txt.replace("declared Repo Mode above", "omitted").replace("First-Principles Project Re-Imagination", "declared Repo Mode above First-Principles Project Re-Imagination", 1)
+                open(p_fp, "w", encoding="utf-8").write(ooo_txt)
+                assert_true(
+                    any("out-of-order:declared Repo Mode above" in e for e in hf_mod.scan_handoff(p_fp, fp_name, ledger_dir=fake_ledger, worktree_dir=fake_wt)),
+                    f"scan_handoff({fp_name}) rejects trade-off clause moved before first-principles clause",
+                )
+
     run_v31_nav_unit_tests(tmp_root)
 
 

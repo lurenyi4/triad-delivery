@@ -189,40 +189,13 @@ _TABLE_STATUS_CELL_RE = re.compile(
 )
 _CODE_LIT_CELL_RE = re.compile(r"^(`+)(?!`)[A-Za-z_][A-Za-z0-9_]*\1$")
 
+FP_REQUIRED_SEQUENCE = ("First-Principles Project Re-Imagination", "irreducible ground-truth", "challenge inherited premises and boundaries", "re-imagine from first principles", "delete/ablate", "ablation", "declared Repo Mode above")
+_DYNAMIC_SLOT_RE = re.compile(r"^([ \t]*-[ \t]*\*\*(?:Ultimate Goal|AI-Ready Workspace)\*\*:)[ \t]*.*$", re.M)
 _REQUIRED_HANDOFF_TOKENS = {
-    "full": (
-        "ROLE: READ_ONLY_REVIEWER_SUBAGENT",
-        "Self-Discovery & Anti-Anchoring Protocol",
-        "- **Repo Mode**:",
-        "VERDICT: APPROVED",
-        "VERDICT: CHANGES_REQUIRED",
-    ),
-    "ontology": (
-        "ROLE: READ_ONLY_AUDIT_SUBAGENT",
-        "zero inherited round history",
-        "- **Repo Mode**:",
-        "Goal-Alignment & Proxy-Gap Ontology",
-        "Internal Code/Model Ontology",
-        "Greenfield Ideal vs Minimal-Change/Ablation Trade-off",
-        "VERDICT: APPROVED",
-        "VERDICT: CHANGES_REQUIRED",
-    ),
-    "external_goal": (
-        "ROLE: READ_ONLY_EXTERNAL_AUDITOR",
-        "Read-only inspection ONLY",
-        "- **Ultimate Goal**:",
-        "- **Repo Mode**:",
-        "- **AI-Ready Workspace**:",
-        "VERDICT: APPROVED",
-        "VERDICT: CHANGES_REQUIRED",
-    ),
-    "brainstorm": (
-        "ROLE: READ_ONLY_DIRECTION_ADVISOR",
-        "Read-only inspection ONLY",
-        "- **Ultimate Goal**:",
-        "- **Repo Mode**:",
-        "- **AI-Ready Workspace**:",
-    ),
+    "full": ("ROLE: READ_ONLY_REVIEWER_SUBAGENT", "Self-Discovery & Anti-Anchoring Protocol", "- **Repo Mode**:", "VERDICT: APPROVED", "VERDICT: CHANGES_REQUIRED"),
+    "ontology": ("ROLE: READ_ONLY_AUDIT_SUBAGENT", "zero inherited round history", "- **Repo Mode**:", "Goal-Alignment & Proxy-Gap Ontology", "Internal Code/Model Ontology", *FP_REQUIRED_SEQUENCE, "Greenfield Ideal vs Minimal-Change/Ablation Trade-off", "VERDICT: APPROVED", "VERDICT: CHANGES_REQUIRED"),
+    "external_goal": ("ROLE: READ_ONLY_EXTERNAL_AUDITOR", "Read-only inspection ONLY", "- **Ultimate Goal**:", "- **Repo Mode**:", "- **AI-Ready Workspace**:", *FP_REQUIRED_SEQUENCE, "VERDICT: APPROVED", "VERDICT: CHANGES_REQUIRED"),
+    "brainstorm": ("ROLE: READ_ONLY_DIRECTION_ADVISOR", "Read-only inspection ONLY", "- **Ultimate Goal**:", "- **Repo Mode**:", "- **AI-Ready Workspace**:", *FP_REQUIRED_SEQUENCE),
 }
 
 
@@ -373,9 +346,29 @@ def is_ai_ready_nav_doc(rel_path, include_stems=True):
     return not any(seg in excl for seg in parts[:-1])
 
 
+def _strip_dynamic_slots(text):
+    return _DYNAMIC_SLOT_RE.sub(r"\1 <SLOT>", text or "")
+
+
+def missing_first_principles_sequence(text):
+    """Return missing or out-of-order first-principles re-imagination clauses in required sequence."""
+    body = _strip_dynamic_slots(text)
+    pos = 0
+    for tok in FP_REQUIRED_SEQUENCE:
+        idx = body.find(tok, pos)
+        if idx < 0:
+            return [tok if tok not in body else f"out-of-order:{tok}"]
+        pos = idx + len(tok)
+    return []
+
+
 def missing_handoff_tokens(kind, text):
-    """Return required structural tokens missing from a rendered unanchored handoff."""
-    return [tok for tok in _REQUIRED_HANDOFF_TOKENS.get(kind, ()) if tok not in (text or "")]
+    """Return required structural tokens missing (or out-of-sequence first-principles clauses) from a handoff."""
+    body = _strip_dynamic_slots(text)
+    missing = [tok for tok in _REQUIRED_HANDOFF_TOKENS.get(kind, ()) if tok not in body]
+    if kind in ("ontology", "external_goal", "brainstorm"):
+        missing.extend(x for x in missing_first_principles_sequence(body) if x not in missing)
+    return missing
 
 
 def mask_worktree_aliases(text, worktree_aliases=()):

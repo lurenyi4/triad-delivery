@@ -285,6 +285,13 @@ def render_full_handoff(stage, worktree_dir, master_base_sha="", diff_patch_path
 """
 
 
+FIRST_PRINCIPLES_CORE_CLAUSE = (
+    "Strip away inherited analogies and assumptions — deconstruct the project down to its irreducible ground-truth "
+    "problem, invariants, and hard constraints; challenge inherited premises and boundaries; and re-imagine from first principles "
+    "what the project and core abstractions should look like from scratch (naming layers, concepts, or workflows to delete/ablate rather than patch)."
+)
+
+
 def render_ontology_handoff(worktree_dir, goal_ref="", repo_mode="brownfield"):
     goal_clean = (goal_ref or "").strip()
     goal_line = f"- **Ultimate Goal**: {goal_clean}\n" if goal_clean else ""
@@ -298,10 +305,10 @@ def render_ontology_handoff(worktree_dir, goal_ref="", repo_mode="brownfield"):
 Audit THREE ontological layers from first principles:
 1. **Goal-Alignment & Proxy-Gap Ontology**: Compare the actual artifacts, abstractions, and verification gates directly against the original **Ultimate Goal** (discovered from the Ultimate Goal input or neutral target/spec files in the workspace). Where have our models, proxy metrics, or surface patches drifted away from or substituted for the real end goal? State clearly what real gaps still separate the current state from the Ultimate Goal and what concrete work is still needed to reach it.
 2. **Internal Code/Model Ontology**: Orchestrate an audit of my codebase. Enumerate all the places we have code to work around an underlying ontological issue. Respect E2E test boundaries: E2E covers stable-environment core normal flows complementing unit tests, and NEVER adds meta-tests for test scripts (do NOT flag absent extreme-edge/env-drift/rare-timing E2E cases or absent test-script unit tests as defects).
-3. **Greenfield Ideal vs Minimal-Change/Ablation Trade-off**: First think with a greenfield mindset (assuming zero legacy baggage, existing frameworks, or resource constraints, what would the optimal from-scratch design be?). Then weigh that ideal against minimal-change & safe ablation for the declared Repo Mode above: in `greenfield` repos favor the optimal from-scratch design; in `brownfield` repos protect live production behavior via minimal changes and safe ablation unless a greenfield redesign pays down high-interest debt enough to justify its blast radius and migration risk.
+3. **First-Principles Project Re-Imagination & Greenfield Ideal vs Minimal-Change/Ablation Trade-off**: {FIRST_PRINCIPLES_CORE_CLAUSE} Then weigh that first-principles greenfield ideal against minimal-change & safe ablation for the declared Repo Mode above: in `greenfield` repos favor the optimal from-scratch design; in `brownfield` repos protect live production behavior via minimal changes and safe ablation unless a first-principles redesign pays down high-interest debt enough to justify its blast radius and migration risk.
 
 - **Output Language**: Write all findings, explanations, and `Not checked:` text in **Simplified Chinese**. Keep only validator-required English protocol tokens (`[critical]`, `[major]`, `[minor]`, `[nit]`, `[pre-existing]`, `No issues found.`, `Not checked:`, `VERDICT: APPROVED`, `VERDICT: CHANGES_REQUIRED`).
-- **Output Format**: List each goal-alignment gap or ontological workaround one per line (or `No issues found.`): `[Severity] file:line (or Goal-Gap) | deviation from Ultimate Goal or underlying ontological workaround | falsification check | root-cause redesign/action needed` (mark untouched legacy issues `[pre-existing]`, or `[pre-existing] [critical]`/`[pre-existing] [major]` for real core-path P0/P1 legacy defects; block `[critical]`/`[major]` only on genuine goal-alignment breaks, core-path defects, or structural model breaks). Second-to-last line: `Not checked: <blind spots>`. Final line: `VERDICT: APPROVED` or `VERDICT: CHANGES_REQUIRED`.
+- **Output Format**: List each goal-alignment gap or ontological workaround one per line (or `No issues found.`): `[Severity] file:line (or Goal-Gap) | deviation from Ultimate Goal or underlying ontological workaround | falsification check | root-cause redesign/action needed (including any re-imagined core or layers to delete)` (mark untouched legacy issues `[pre-existing]`, or `[pre-existing] [critical]`/`[pre-existing] [major]` for real core-path P0/P1 legacy defects; block `[critical]`/`[major]` only on genuine goal-alignment breaks, core-path defects, or structural model breaks). Second-to-last line: `Not checked: <blind spots>`. Final line: `VERDICT: APPROVED` or `VERDICT: CHANGES_REQUIRED`.
 """
 
 
@@ -322,11 +329,11 @@ STRICT RULES:
 Compare the current artifacts, implementation, and verification setup directly against the Ultimate Goal above:
 1. Have we drifted from the original Ultimate Goal, or substituted proxy metrics / surface workarounds for real goal completion?
 2. What concrete gaps (P0/P1 blocking visual, structural, functional, or ontological defects) still separate the current state from the Ultimate Goal, and what specific actions are needed next to reach it?
-3. Applying a greenfield mindset (assuming zero legacy baggage, existing frameworks, or resource constraints) alongside minimal-change & safe-ablation risk trade-offs for the declared Repo Mode above, is there a better-fit design path whose payoff clearly justifies its blast radius?
+3. **First-Principles Project Re-Imagination**: {FIRST_PRINCIPLES_CORE_CLAUSE} Then weigh that greenfield ideal against minimal-change & safe-ablation risk trade-offs for the declared Repo Mode above to identify any better-fit path whose payoff clearly justifies its blast radius.
 
 Output concisely in English:
 1. Blocking P0/P1 gaps & concrete next actions (exact file/artifact evidence, or `None`)
-2. Non-blocking notes (or `None`)
+2. Non-blocking notes & first-principles re-imagination / layers to delete (or `None`)
 3. `Not checked: <blind spots>`
 4. Final line: `VERDICT: APPROVED` or `VERDICT: CHANGES_REQUIRED`
 """
@@ -367,12 +374,12 @@ STRICT RULES:
 {mode_line}- **AI-Ready Workspace**: `{worktree_dir}`
 
 Propose the best high-level architecture direction (single-pass advisory — no review-and-revise loop):
-1. **Greenfield Ideal**: Assuming zero legacy baggage, existing frameworks, or resource constraints, what is the cleanest from-scratch design?
+1. **First-Principles Project Re-Imagination & Greenfield Ideal**: {FIRST_PRINCIPLES_CORE_CLAUSE}
 2. **Repo-Fit Trade-off**: Weighing live production safety, minimal change, and safe ablation against greenfield payoff for the declared Repo Mode above, what direction and key module/data-shape boundaries do you recommend?
 3. **One-Way-Door Risks & Alternatives**: Highlight irreversible risks, hidden premises to spike before coding, and 1-2 concrete trade-off options.
 
 Output concisely in English:
-1. Recommended direction & core data/boundary shape
+1. Recommended direction, challenged premises, core data/boundary shape & layers to delete
 2. Greenfield vs minimal-change/ablation trade-off & one-way-door risks
 3. Key open questions / spikes to verify before coding
 4. `Not checked: <blind spots>`
@@ -439,7 +446,7 @@ def scan_handoff(path, kind, ledger_dir="", worktree_dir="", forbidden_paths=())
     errors.extend(_scan_controller_leaks(text, norm_m, ledger_dir, worktree_dir, goal_mode=False))
 
     if kind in ("full", "ontology", "external_goal", "brainstorm"):
-        missing_req = _aa.missing_handoff_tokens(kind, text)
+        missing_req = _aa.missing_handoff_tokens(kind, text_m)
         if missing_req:
             errors.append(f"{kind} handoff missing required sections: {', '.join(missing_req)}")
         for fp in forbidden_paths or ():
