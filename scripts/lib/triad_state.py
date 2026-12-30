@@ -35,13 +35,9 @@ MAX_AUTO_ROUNDS = 3
 MAX_LOCAL_AUTO_ROUNDS = 5
 LOCAL_CHECKPOINT_STEP = 5
 REVIEW_EPHEMERAL_KEYS = (
-    "ro_fp_before_file",
-    "reviewed_tree",
-    "ro_verified_tree",
-    "input_full_dir",
-    "input_focused_dir",
-    "input_onto_dir",
-    "input_ext_goal_dir",
+    "ro_fp_before_file", "reviewed_tree", "ro_verified_tree",
+    "input_full_dir", "input_focused_dir", "input_onto_dir", "input_ext_goal_dir",
+    "human_e2e_skip_tree", "human_e2e_skip_ro_fp", "human_e2e_skip_reason",
 )
 BUILD_AND_REVIEW_EPHEMERAL_KEYS = (
     "tree_pre_build",

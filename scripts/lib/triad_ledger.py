@@ -141,12 +141,24 @@ def summarize_repo_history(repo_name, ledger_file=None):
     return {"runs": len(rows), "weeds_encoded": weeds, "recurring_defects": recurring}
 
 
+def _human_e2e_waived(st, tree_pre, ro_fp):
+    return bool(
+        tree_pre and ro_fp and st.get("commit_sha")
+        and st.get("human_e2e_skip_tree") == tree_pre
+        and st.get("human_e2e_skip_ro_fp") == ro_fp
+        and (st.get("human_e2e_skip_reason") or "").strip()
+    )
+
+
 def _derive_ledger_verify_status(ledger_dir, st, tree_pre, e2e_policy, gen_before, has_commit_sha):
+    ro_fp = st.get("ro_fp_before_file", "")
     derived = derive_verify_status(
         ledger_dir, tree_pre, e2e_policy=e2e_policy, pre_build_gen=gen_before,
-        qa_required=bool(st.get("qa_required", False)),
+        qa_required=bool(st.get("qa_required", False)), ro_fp=ro_fp,
+        human_e2e_waived=_human_e2e_waived(st, tree_pre, ro_fp),
+        human_e2e_required=bool(st.get("human_e2e_required", False)),
     )
-    if derived == "VERIFIED" and not has_commit_sha and tree_pre:
+    if derived in ("VERIFIED", "PENDING") and not has_commit_sha and tree_pre:
         if st.get("reviewed_tree") == tree_pre and st.get("ro_verified_tree") != tree_pre:
             return "INCONCLUSIVE", False
         if not check_candidate_live_consistent(st, tree_pre):
@@ -184,7 +196,7 @@ def cmd_record_ledger(args):
         fail("--cr-rounds must be >= 0")
 
     ledger_dir, gen_before, tree_pre_before, e2e_policy_before, rec_sha_before, derived_verify = "", 0, "", "local_e2e", "", ""
-    qa_req_before, ro_ver_before, ro_fp_before, vfp_before, rev_tree_before, has_commit_sha = False, "", "", "", "", False
+    qa_req_before, he2e_req_before, ro_ver_before, ro_fp_before, vfp_before, rev_tree_before, has_commit_sha = False, False, "", "", "", "", False
     ledger_ref = args.ledger or ("" if (task and repo) else os.environ.get("TRIAD_LEDGER", ""))
     if ledger_ref:
         ledger_dir = resolve_ledger(ledger_ref)
@@ -202,6 +214,7 @@ def cmd_record_ledger(args):
         tree_pre_before = tree_pre
         e2e_policy_before = active_e2e_policy(st, tree_pre)
         qa_req_before = bool(st.get("qa_required", False))
+        he2e_req_before = bool(st.get("human_e2e_required", False))
         ro_ver_before = st.get("ro_verified_tree", "")
         ro_fp_before = st.get("ro_fp_before_file", "")
         vfp_before = st.get("verified_fp_file", "")
@@ -287,6 +300,7 @@ def cmd_record_ledger(args):
                     or cur_st.get("tree_pre_build", "") != tree_pre_before
                     or cur_e2e_policy != e2e_policy_before
                     or bool(cur_st.get("qa_required", False)) != qa_req_before
+                    or bool(cur_st.get("human_e2e_required", False)) != he2e_req_before
                     or cur_st.get("ro_verified_tree", "") != ro_ver_before
                     or cur_st.get("ro_fp_before_file", "") != ro_fp_before
                     or cur_st.get("verified_fp_file", "") != vfp_before

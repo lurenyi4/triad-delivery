@@ -12,14 +12,16 @@ from .triad_compat import (
     platform_temp_parents,
     strip_trailing_sep,
 )
+from .human_e2e_contract import verify_open_human_e2e_handoffs
 from .triad_ext import enforce_external_review_gate
-from .triad_receipts import check_blocking_receipts
+from .triad_receipts import evaluate_final_commit_gate
 from .triad_review import verify_unanchored_handoffs
 from .triad_state import (
     COMMIT_SH,
     SKILL_DIR,
     SNAPSHOT_PY,
     active_e2e_policy,
+    adopted_ext_reviewers,
     append_unique,
     check_frozen_ro_live,
     clean_git_env,
@@ -54,26 +56,18 @@ def cmd_commit(args):
         fail("Fresh ONTOLOGY_AUDIT is required before committing (re-run prepare-cr).")
     if st.get("ro_verified_tree") != reviewed_tree:
         fail("RO integrity has not been verified for REVIEWED_TREE. Run 'scripts/triad verify-ro --ledger <LEDGER_DIR>' before committing.")
+    if not (args.message or "").strip():
+        fail("commit message must be non-empty")
     enforce_frozen_ro(ledger_dir, st)
     verify_unanchored_handoffs(ledger_dir, st)
     tree_pre = st.get("tree_pre_build", "")
-    check_blocking_receipts(
-        ledger_dir,
-        tree_pre,
-        allow_no_verify=bool(tree_pre and st.get("allow_no_verify_tree") == tree_pre),
-        e2e_policy=active_e2e_policy(st, tree_pre),
-        stage="final",
-        pre_build_gen=st.get("pre_build_gen", 0),
-        qa_required=bool(st.get("qa_required", False)),
-    )
-
-    if not (args.message or "").strip():
-        fail("commit message must be non-empty")
+    if not tree_pre or tree_pre != reviewed_tree:
+        fail("REVIEWED_TREE does not match TREE_PRE_BUILD. Re-run Step 2+3 before committing.")
+    ro_fp = st.get("ro_fp_before_file", "")
+    skip_he2e = getattr(args, "skip_human_e2e", None)
     skip_ext = bool(getattr(args, "skip_external_review", False))
     skip_reason = getattr(args, "skip_reason", "")
-    ro_fp = st.get("ro_fp_before_file", "")
     gen_before = st.get("pre_build_gen", 0)
-    enforce_external_review_gate(st, reviewed_tree, skip_external=skip_ext, skip_reason=skip_reason)
 
     with ledger_lock(ledger_dir):
         cur_st = read_state_unlocked(ledger_dir)
@@ -83,22 +77,27 @@ def cmd_commit(args):
             cur_st.get("reviewed_tree") != reviewed_tree
             or cur_st.get("ro_verified_tree") != reviewed_tree
             or cur_st.get("ro_fp_before_file", "") != ro_fp
-            or cur_st.get("tree_pre_build", "") != tree_pre
+            or cur_st.get("tree_pre_build", "") != reviewed_tree
             or cur_st.get("pre_build_gen", 0) != gen_before
             or cur_st.get("input_onto_dir", "") != st.get("input_onto_dir", "")
         ):
             fail("review or RO state changed before commit; re-run verify-ro and retry.")
-        check_blocking_receipts(
-            ledger_dir,
-            tree_pre,
+        if adopted_ext_reviewers(cur_st, reviewed_tree):
+            enforce_external_review_gate(cur_st, reviewed_tree, skip_external=skip_ext, skip_reason=skip_reason)
+        gate = evaluate_final_commit_gate(
+            ledger_dir, tree_pre, reviewed_tree=reviewed_tree,
             allow_no_verify=bool(tree_pre and cur_st.get("allow_no_verify_tree") == tree_pre),
-            e2e_policy=active_e2e_policy(cur_st, tree_pre),
-            stage="final",
-            pre_build_gen=gen_before,
-            qa_required=bool(cur_st.get("qa_required", False)),
+            e2e_policy=active_e2e_policy(cur_st, tree_pre), pre_build_gen=gen_before,
+            qa_required=bool(cur_st.get("qa_required", False)), ro_fp=ro_fp,
+            human_e2e_required=bool(cur_st.get("human_e2e_required", False)), skip_human_e2e=skip_he2e,
         )
+        verify_open_human_e2e_handoffs(ledger_dir, cur_st, items=gate["he"]["all"])
+        if not gate["ok"]:
+            fail(gate["block_message"])
+        he2e_info = gate["he2e_info"]
         gate_info = enforce_external_review_gate(cur_st, reviewed_tree, skip_external=skip_ext, skip_reason=skip_reason)
         gate_val = gate_info if args.json else (f"skipped:{gate_info['skip_reason']}" if gate_info["skipped"] else f"cleared:{','.join(gate_info['cleared'])}")
+        he2e_val = he2e_info if args.json else (f"skipped:{he2e_info['skip_reason']}" if he2e_info["skipped"] else f"cleared:{','.join(he2e_info['cleared'])}")
         if args.dry_run:
             emit_kv_or_json({
                 "DRY_RUN": True,
@@ -107,6 +106,7 @@ def cmd_commit(args):
                 "REVIEWED_TREE": reviewed_tree,
                 "MESSAGE": args.message,
                 "EXT_REVIEW_GATE": gate_val,
+                "HUMAN_E2E_GATE": he2e_val,
             }, args.json)
             return
 
@@ -134,9 +134,13 @@ def cmd_commit(args):
                 fail("commit succeeded but failed to read HEAD SHA", code=3)
             commit_sha = sha_res.stdout.strip()
         cur_st["commit_sha"] = commit_sha
+        if he2e_info["skipped"]:
+            cur_st["human_e2e_skip_tree"] = reviewed_tree
+            cur_st["human_e2e_skip_ro_fp"] = ro_fp
+            cur_st["human_e2e_skip_reason"] = he2e_info["skip_reason"]
         write_state_unlocked(ledger_dir, cur_st)
 
-    emit_kv_or_json({"COMMIT_SHA": commit_sha, "REVIEWED_TREE": reviewed_tree, "EXT_REVIEW_GATE": gate_val}, args.json)
+    emit_kv_or_json({"COMMIT_SHA": commit_sha, "REVIEWED_TREE": reviewed_tree, "EXT_REVIEW_GATE": gate_val, "HUMAN_E2E_GATE": he2e_val}, args.json)
 
 
 def list_registered_worktrees(repo_dir):

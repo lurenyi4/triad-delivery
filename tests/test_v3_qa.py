@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 
-from test_helpers import CAN_SYMLINK, FALSE_CMD, REAL_SKILL, SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, fill_slots, git_commit, make_dir_link, rm_dir_link, run
+from test_helpers import CAN_SYMLINK, FALSE_CMD, REAL_SKILL, SCRIPTS, SKIP_BOTH, TRIAD, TRUE_CMD, assert_eq, assert_true, fill_slots, git_commit, make_dir_link, rm_dir_link, run
 from test_v3_hardening import run_v3_hardening_tests
 
 
@@ -95,8 +95,11 @@ def _test_qa_discovery_and_evidence_unit(triad_mod, tmp_root):
         _, bad_t1, st_t1 = tr_mod.classify_receipts(ev_tmp, t1, stage="final", pre_build_gen=2, qa_required=True)
         assert_eq(st_t1, "INCONCLUSIVE", "cross-gen qa NOT_VERIFIED on same tree blocks later gen VERIFIED")
         assert_eq(len(bad_t1), 1, "cross-gen qa NOT_VERIFIED is reported in bad receipts")
-        _, _, st_t2 = tr_mod.classify_receipts(ev_tmp, t2, stage="final", pre_build_gen=2, qa_required=False)
+        _, _, st_t2 = tr_mod.classify_receipts(ev_tmp, t2, stage="final", pre_build_gen=2, qa_required=False, human_e2e_waived=True)
         assert_eq(st_t2, "PENDING", "qa receipt history enforces qa obligation even if state flag is False")
+        tr_mod.save_receipts(ev_tmp, [{"name": "e2e", "kind": "e2e", "tree": t2, "pre_build_gen": 2, "status": "VERIFIED", "mode": "command", "exit_code": 0}])
+        _, _, st_t2_no_qa = tr_mod.classify_receipts(ev_tmp, t2, stage="final", pre_build_gen=2, qa_required=False, human_e2e_waived=True)
+        assert_eq(st_t2_no_qa, "VERIFIED", "without qa history t2 derives VERIFIED (proving prior PENDING check is non-vacuous)")
 
 
 def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
@@ -207,7 +210,7 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     recs_after_mut = json.loads(open(os.path.join(ledger, "verify-receipts.json"), encoding="utf-8").read())
     assert_true(not any(r.get("name") == "mut-smoke" for r in recs_after_mut), "mutating frozen command receipt is discarded")
 
-    r_non_qa_taint = run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--record-only", "--name", "spoof", "--status", "VERIFIED", "--summary", "tampered"])
+    r_non_qa_taint = run([TRIAD, "verify", "--ledger", ledger, "--record-only", "--name", "spoof", "--status", "VERIFIED", "--summary", "tampered"])
     assert_eq(r_non_qa_taint.returncode, 3, "frozen-tree non-qa verify catches existing tamper with exit 3")
 
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n")
@@ -229,7 +232,7 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     fail_out = json.loads(r_fail.stdout)
     assert_eq(fail_out["VERIFY_KIND"], "qa", "verify --qa emits VERIFY_KIND=qa")
     assert_eq(fail_out["RO_INTEGRITY"], "OK", "verify --qa confirms RO_INTEGRITY=OK despite .ext-qa-test/")
-    r_qa_c1 = run([TRIAD, "commit", "--ledger", ledger, "-m", "should block", "--skip-external-review", "--skip-reason", "offline qa test"])
+    r_qa_c1 = run([TRIAD, "commit", "--ledger", ledger, "-m", "should block", *SKIP_BOTH])
     assert_true(r_qa_c1.returncode == 2 and "blocking verification receipt(s) not VERIFIED" in r_qa_c1.stderr, "QA NOT_VERIFIED hard-blocks commit")
     assert_eq(run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--verify-status", "VERIFIED"]).returncode, 2, "QA NOT_VERIFIED blocks VERIFIED ledger claim")
 
@@ -237,7 +240,7 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(r_overwrite.returncode, 0, "append-only same-tree green QA receipt records without deleting failure")
     qa_hist = [r for r in json.loads(open(os.path.join(ledger, "verify-receipts.json"), encoding="utf-8").read()) if r.get("kind") == "qa" and r.get("tree") == r1_tree]
     assert_eq(len(qa_hist), 2, "both NOT_VERIFIED and subsequent VERIFIED QA attempts are preserved on same tree")
-    r_qa_c2 = run([TRIAD, "commit", "--ledger", ledger, "-m", "still blocked", "--skip-external-review", "--skip-reason", "offline qa test"])
+    r_qa_c2 = run([TRIAD, "commit", "--ledger", ledger, "-m", "still blocked", *SKIP_BOTH])
     assert_true(r_qa_c2.returncode == 2 and "blocking verification receipt(s) not VERIFIED" in r_qa_c2.stderr, "same-tree green QA receipt never clears prior NOT_VERIFIED for commit")
     assert_eq(run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--verify-status", "VERIFIED"]).returncode, 2, "same-tree green QA receipt never clears prior NOT_VERIFIED for ledger")
 
@@ -264,11 +267,11 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(r_stale_tree.returncode, 2, "verify --qa rejects late candidate A tree on frozen candidate B")
     assert_true("does not match current frozen REVIEWED_TREE" in r_stale_tree.stderr, "mismatched --tree stderr explains candidate mismatch")
 
-    r_qa_c3 = run([TRIAD, "commit", "--ledger", ledger, "-m", "block before retest", "--skip-external-review", "--skip-reason", "offline qa test"])
+    r_qa_c3 = run([TRIAD, "commit", "--ledger", ledger, "-m", "block before retest", *SKIP_BOTH])
     assert_true(r_qa_c3.returncode == 2 and "deferred external QA acceptance incomplete" in r_qa_c3.stderr, "R2 deferred_qa still blocks commit before QA retest")
     r_inc = _qa_verify(ledger, r2_tree, "INCONCLUSIVE", "req-1 run-2 env timeout")
     assert_eq(r_inc.returncode, 0, "R2 INCONCLUSIVE QA receipt records cleanly")
-    r_qa_c4 = run([TRIAD, "commit", "--ledger", ledger, "-m", "block on inconclusive", "--skip-external-review", "--skip-reason", "offline qa test"])
+    r_qa_c4 = run([TRIAD, "commit", "--ledger", ledger, "-m", "block on inconclusive", *SKIP_BOTH])
     assert_true(r_qa_c4.returncode == 2 and "blocking verification receipt(s) not VERIFIED" in r_qa_c4.stderr, "INCONCLUSIVE QA receipt blocks commit")
 
     open(os.path.join(wt_qa_run, "retest.json"), "w", encoding="utf-8").write('{"runKey":"run-3"}\n')
@@ -291,7 +294,7 @@ def _test_qa_delegation_and_ro_lock_e2e(tmp_root):
     assert_eq(run(["git", "-C", wt, "branch", "-D", "decoy-branch"]).returncode, 0, "remove decoy branch")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "re-verify RO after restoring original ref")
 
-    c_res = json.loads(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: qa verified", "--skip-external-review", "--skip-reason", "offline qa test", "--json"]).stdout)
+    c_res = json.loads(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: qa verified", *SKIP_BOTH, "--json"]).stdout)
     tree_ls = run(["git", "-C", wt, "ls-tree", "-r", "--name-only", c_res["COMMIT_SHA"]]).stdout
     assert_true(".ext-qa-test" not in tree_ls, "committed git tree never includes .ext-qa-test/")
     r_led = json.loads(run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--verify-artifact", "unit+qa", "--json"]).stdout)
@@ -336,7 +339,7 @@ def _test_qa_retest_persists_across_local_e2e_repair(tmp_root):
     p2_waive = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--allow-no-e2e", "--json"]).stdout)
     assert_eq(p2_waive["QA_REQUIRED"], True, "--allow-no-e2e never clears task-level QA_REQUIRED")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "persist R2 waive verify-ro")
-    r_qa_c5 = run([TRIAD, "commit", "--ledger", ledger, "-m", "waive cannot bypass qa", "--skip-external-review", "--skip-reason", "offline qa test"])
+    r_qa_c5 = run([TRIAD, "commit", "--ledger", ledger, "-m", "waive cannot bypass qa", *SKIP_BOTH])
     assert_true(r_qa_c5.returncode == 2 and "required external QA retest/acceptance incomplete" in r_qa_c5.stderr, "--allow-no-e2e cannot bypass task-level QA_REQUIRED")
 
     assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--qa", "--record-only", "--tree", p2_waive["REVIEWED_TREE"], "--name", "ext-qa", "--status", "VERIFIED", "--summary", "retest passed"]).returncode, 0, "persist R2 QA retest VERIFIED")
@@ -347,15 +350,15 @@ def _test_qa_retest_persists_across_local_e2e_repair(tmp_root):
     open(cm_hook, "w", encoding="utf-8", newline="\n").write("#!/bin/sh\ngrep -q '^feat:' \"$1\" || { echo 'bad msg' >&2; exit 1; }\n")
     os.chmod(cm_hook, 0o755)
     assert_eq(run(["git", "-C", wt, "config", "core.hooksPath", hooks_dir]).returncode, 0, "enable test commit-msg hook")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "bad message", "--skip-external-review", "--skip-reason", "offline hook test"]).returncode, 1, "commit-msg hook rejection returns rc=1")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "bad message", *SKIP_BOTH]).returncode, 1, "commit-msg hook rejection returns rc=1")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["RO_VERIFIED_TREE"], p2_waive["REVIEWED_TREE"], "clean commit-msg rejection preserves RO_VERIFIED_TREE and restores index")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: retry passes", "--skip-external-review", "--skip-reason", "offline hook test"]).returncode, 0, "retrying commit after clean commit-msg rejection passes enforce_frozen_ro")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: retry passes", *SKIP_BOTH]).returncode, 0, "retrying commit after clean commit-msg rejection passes enforce_frozen_ro")
 
     os.unlink(cm_hook)
     pc_hook = os.path.join(hooks_dir, "pre-commit")
     open(pc_hook, "w", encoding="utf-8", newline="\n").write("#!/bin/sh\necho '# hook edit' >> app.py\ngit add app.py\n")
     os.chmod(pc_hook, 0o755)
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: hook rewrites", "--skip-external-review", "--skip-reason", "offline hook test"]).returncode, 4, "mutating pre-commit hook soft-resets and exits 4")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: hook rewrites", *SKIP_BOTH]).returncode, 4, "mutating pre-commit hook soft-resets and exits 4")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["RO_VERIFIED_TREE"], "", "exit 4 hook mutation revokes RO_VERIFIED_TREE")
     r_hook_led = run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--verify-status", "VERIFIED"])
     assert_eq(r_hook_led.returncode, 2, "uncommitted record-ledger rejects VERIFIED after exit 4 hook mutation")
@@ -366,7 +369,7 @@ def _test_qa_retest_persists_across_local_e2e_repair(tmp_root):
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write("\n".join(ln for ln in app_lines if ln != "# hook edit") + "\n")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "restore clean RO state after hook rollback")
 
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: closed qa retest", "--skip-external-review", "--skip-reason", "offline qa test"]).returncode, 0, "commit succeeds after R2 QA retest VERIFIED")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: closed qa retest", *SKIP_BOTH]).returncode, 0, "commit succeeds after R2 QA retest VERIFIED")
     assert_eq(run([TRIAD, "cleanup", "--ledger", ledger, "--skip-ledger", "--bind-branch", "feat/v3-qa-persist-ok"]).returncode, 0, "cleanup persist worktree")
 
 
@@ -396,7 +399,7 @@ def _test_stripped_exec_bits_end_to_end(tmp_root):
     assert_eq(run(cli + ["prepare-cr", "--ledger", ledger, "--scope", "full"]).returncode, 0, "no-exec prepare-cr succeeds")
     assert_eq(run(cli + ["check-handoff", "--ledger", ledger]).returncode, 0, "no-exec check-handoff succeeds")
     assert_eq(run(cli + ["verify-ro", "--ledger", ledger]).returncode, 0, "no-exec verify-ro succeeds")
-    assert_eq(run(cli + ["commit", "--ledger", ledger, "-m", "feat: works without +x", "--skip-external-review", "--skip-reason", "offline no-exec test"]).returncode, 0, "no-exec commit succeeds")
+    assert_eq(run(cli + ["commit", "--ledger", ledger, "-m", "feat: works without +x", *SKIP_BOTH]).returncode, 0, "no-exec commit succeeds")
     assert_eq(run(cli + ["cleanup", "--ledger", ledger, "--skip-ledger", "--bind-branch", "feat/no-exec-ok"]).returncode, 0, "no-exec cleanup succeeds")
 
 

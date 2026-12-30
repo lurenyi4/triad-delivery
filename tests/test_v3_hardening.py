@@ -7,7 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from test_helpers import SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, git_commit, run
+from test_helpers import SCRIPTS, SKIP_BOTH, TRIAD, TRUE_CMD, assert_eq, assert_true, git_commit, run
 
 
 def _qa_verify(ledger, tree, status, summary, name="ext-qa", extra=()):
@@ -152,7 +152,7 @@ def _test_v3_r2_hardening_e2e(tmp_root):
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["RO_VERIFIED_TREE"], "", "auto-derived live drift revokes RO_VERIFIED_TREE")
     open(os.path.join(wt, "app.py"), "w", encoding="utf-8").write(v2_src)
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "verify-ro before final commit")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: qa-a resolved", "--skip-external-review", "--skip-reason", "offline qa hardening test"]).returncode, 0, "commit succeeds after same-name qa-a resolution")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: qa-a resolved", *SKIP_BOTH]).returncode, 0, "commit succeeds after same-name qa-a resolution")
     assert_eq(run([TRIAD, "cleanup", "--ledger", ledger, "--skip-ledger", "--bind-branch", "feat/v3-r3-ok"]).returncode, 0, "cleanup r2/r3 hardening worktree")
 
 
@@ -225,7 +225,7 @@ def _test_v3_r3_submodule_pre_freeze_e2e(tmp_root):
     assert_true("derives INCONCLUSIVE" in r_sub_led.stderr, "dirty submodule record-ledger derives INCONCLUSIVE")
     open(dep_file, "w", encoding="utf-8").write(dep_orig)
     r_sub_ok = json.loads(run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", ext_tsv, "--json"]).stdout)
-    assert_eq(r_sub_ok["VERIFY_STATUS"], "VERIFIED", "clean submodule pre-build-only record-ledger derives VERIFIED")
+    assert_eq(r_sub_ok["VERIFY_STATUS"], "PENDING", "clean submodule pre-build-only record-ledger derives PENDING before Human-E2E")
 
     xgen_sub_dirty = (
         f"import subprocess, sys; [subprocess.run([sys.executable,'-B',*c], check=True) for c in ("

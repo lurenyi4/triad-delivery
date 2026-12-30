@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 
-from test_helpers import FALSE_CMD, TRIAD, TRUE_CMD, assert_eq, assert_true, fill_slots, git_commit, run
+from test_helpers import FALSE_CMD, SKIP_BOTH, TRIAD, TRUE_CMD, assert_eq, assert_true, fill_slots, git_commit, run
 
 
 def _make_git_repo(repo_dir):
@@ -414,9 +414,9 @@ def _test_v29_e2e_gate_and_always_on_ontology(tmp_root):
     chk_ex = json.loads(run([TRIAD, "check-handoff", "--ledger", ledger, "--json"]).stdout)
     assert_eq(chk_ex["REVIEW_MODE"], "R1_2WAY_FULL_ONTO", "check-handoff emits REVIEW_MODE=R1_2WAY_FULL_ONTO")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "allow-no-e2e verify-ro passes")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "chore: allow-no-e2e dry-run", "--skip-external-review", "--skip-reason", "offline e2e test"]).returncode, 0, "commit honors persisted allow_no_e2e_tree")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "chore: allow-no-e2e dry-run", *SKIP_BOTH]).returncode, 0, "commit honors persisted allow_no_e2e_tree")
     r_led_ex = json.loads(run([TRIAD, "record-ledger", "--ledger", ledger, "--ledger-file", v29_tsv, "--json"]).stdout)
-    assert_eq(r_led_ex["VERIFY_STATUS"], "VERIFIED", "record-ledger derives VERIFIED when allow_no_e2e_tree is persisted")
+    assert_eq(r_led_ex["VERIFY_STATUS"], "PENDING", "uncommitted allow-no-e2e without Human-E2E derives PENDING in record-ledger")
 
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "e2e-check"]).returncode, 0, "reset pre-build clears allow_no_e2e_tree")
     assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "shared", "--", *TRUE_CMD]).returncode, 0, "shared unit check verify")
@@ -430,7 +430,7 @@ def _test_v29_e2e_gate_and_always_on_ontology(tmp_root):
     p_ok = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)
     assert_eq(p_ok["E2E_RECEIPTS"], 1, "prepare-cr counts VERIFIED E2E receipt")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "core-e2e verify-ro passes")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: verified with core e2e", "--skip-external-review", "--skip-reason", "offline e2e test"]).returncode, 0, "commit succeeds after VERIFIED E2E receipt")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: verified with core e2e", *SKIP_BOTH]).returncode, 0, "commit succeeds after VERIFIED E2E receipt")
     assert_eq(run([TRIAD, "cleanup", "--ledger", ledger, "--skip-ledger", "--bind-branch", "feat/v29-e2e-ok"]).returncode, 0, "cleanup v29-e2e-gate worktree")
 
 

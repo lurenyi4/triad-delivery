@@ -11,7 +11,7 @@ import sys
 import time
 
 from test_helpers import (
-    FALSE_CMD, TRIAD, TRUE_CMD,
+    FALSE_CMD, SKIP_HUMAN_E2E, TRIAD, TRUE_CMD,
     assert_eq, assert_true, fill_slots, git_commit, rm_dir_link, run,
 )
 
@@ -39,19 +39,19 @@ def _test_ext_review_commit_gate(tmp_root):
     p1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--json"]).stdout)
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "ext-gate R1 verify-ro")
 
-    r_unrev = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: unreviewed"])
+    r_unrev = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: unreviewed", *SKIP_HUMAN_E2E])
     assert_eq(r_unrev.returncode, 2, "triad commit blocks when no external review is recorded")
     assert_true("record-ext-review" in r_unrev.stderr and "--skip-external-review" in r_unrev.stderr, "commit block stderr instructs record-ext-review or --skip-external-review")
     r_ng_no_ad = run([TRIAD, "next-gpt-cycle", "--ledger", ledger])
     assert_eq(r_ng_no_ad.returncode, 2, "next-gpt-cycle blocks when no ADOPTED external review is recorded on REVIEWED_TREE")
     assert_true("ADOPTED" in r_ng_no_ad.stderr, "next-gpt-cycle block stderr explains ADOPTED requirement")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: missing reason", "--skip-external-review"]).returncode, 2, "--skip-external-review requires non-empty --skip-reason")
-    r_stray = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: stray reason", "--skip-reason", "just reason"])
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: missing reason", "--skip-external-review", *SKIP_HUMAN_E2E]).returncode, 2, "--skip-external-review requires non-empty --skip-reason")
+    r_stray = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: stray reason", "--skip-reason", "just reason", *SKIP_HUMAN_E2E])
     assert_eq(r_stray.returncode, 2, "--skip-reason without --skip-external-review exits 2")
     assert_true("--skip-reason requires --skip-external-review" in r_stray.stderr, "--skip-reason stderr specifically names --skip-external-review requirement")
-    r_nl_skip = run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: nl skip", "--skip-external-review", "--skip-reason", "line1\nCOMMIT_SHA=fake"])
+    r_nl_skip = run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: nl skip", "--skip-external-review", "--skip-reason", "line1\nCOMMIT_SHA=fake", *SKIP_HUMAN_E2E])
     assert_true(r_nl_skip.returncode == 2 and "single-line" in r_nl_skip.stderr, "--skip-reason rejects embedded newlines to protect KV output")
-    r_dry = run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: dry skip", "--skip-external-review", "--skip-reason", "user approved waiver", "--json"])
+    r_dry = run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: dry skip", "--skip-external-review", "--skip-reason", "user approved waiver", *SKIP_HUMAN_E2E, "--json"])
     assert_eq(r_dry.returncode, 0, "dry-run commit succeeds with explicit --skip-external-review and --skip-reason")
     assert_eq(json.loads(r_dry.stdout)["EXT_REVIEW_GATE"]["skip_reason"], "user approved waiver", "commit emits recorded skip_reason in EXT_REVIEW_GATE")
 
@@ -95,10 +95,10 @@ def _test_ext_review_commit_gate(tmp_root):
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "full", "--goal", "bypass"]).returncode, 2, "prepare-cr --goal blocks while ADOPTED is unconsumed in current ext_round")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "2"]).returncode, 2, "pre-build --round 2 blocks while ADOPTED is unconsumed in current ext_round")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger, "--round", "1", "--batch", "bypass1"]).returncode, 2, "pre-build --round 1 --batch blocks while ADOPTED is unconsumed in current ext_round")
-    r_blk = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: bypass adopted"])
+    r_blk = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: bypass adopted", *SKIP_HUMAN_E2E])
     assert_eq(r_blk.returncode, 2, "ADOPTED external finding hard-blocks commit even when another reviewer APPROVED")
     assert_true("next-gpt-cycle" in r_blk.stderr, "ADOPTED commit block directs to next-gpt-cycle")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: waive adopted", "--skip-external-review", "--skip-reason", "trying to waive"]).returncode, 2, "--skip-external-review cannot bypass ADOPTED external finding")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: waive adopted", "--skip-external-review", "--skip-reason", "trying to waive", *SKIP_HUMAN_E2E]).returncode, 2, "--skip-external-review cannot bypass ADOPTED external finding")
     assert_eq(run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t1, "--reviewer", "claude", "--verdict", "APPROVED"]).returncode, 2, "cannot overwrite prior ADOPTED review with APPROVED on same REVIEWED_TREE")
     assert_eq(run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t1, "--reviewer", "claude", "--verdict", "CHANGES_REQUIRED", "--disposition", "VETOED", "--reason", "changed mind"]).returncode, 2, "cannot overwrite prior ADOPTED review with VETOED on same REVIEWED_TREE")
 
@@ -126,7 +126,7 @@ def _test_ext_review_commit_gate(tmp_root):
     r_hist_hint = run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t1, "--reviewer", "claude", "--verdict", "APPROVED"])
     assert_true(r_hist_hint.returncode == 2 and "snapshot-pre-fix" in r_hist_hint.stderr, "historic ADOPTED overwrite guidance directs to snapshot-pre-fix instead of next-gpt-cycle")
     assert_eq(run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t1, "--reviewer", "codex", "--verdict", "APPROVED"]).returncode, 0, "record fresh codex APPROVED on zero-diff T1")
-    r_z = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: zero-diff T1"])
+    r_z = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: zero-diff T1", *SKIP_HUMAN_E2E])
     assert_eq(r_z.returncode, 2, "zero-diff next-gpt-cycle cannot commit permanently tainted T1 even with fresh codex APPROVED")
     assert_true("ADOPTED" in r_z.stderr and "permanently blocked" in r_z.stderr and "snapshot-pre-fix" in r_z.stderr, "zero-diff T1 commit block names permanent ADOPTED taint and directs to snapshot-pre-fix")
     r_ng_g2 = run([TRIAD, "next-gpt-cycle", "--ledger", ledger])
@@ -144,9 +144,9 @@ def _test_ext_review_commit_gate(tmp_root):
 
     r_stale_t1 = run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t1, "--reviewer", "codex", "--verdict", "APPROVED"])
     assert_true(r_stale_t1.returncode == 2 and "does not match current frozen REVIEWED_TREE" in r_stale_t1.stderr, "late T1 APPROVED cannot clear frozen unreviewed T2")
-    r_forgot = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: forgot re-review"])
+    r_forgot = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: forgot re-review", *SKIP_HUMAN_E2E])
     assert_eq(r_forgot.returncode, 2, "after next-gpt-cycle fix, commit blocks until external review is re-run on T2")
-    r_skip_after_ad = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: try skip on T2", "--skip-external-review", "--skip-reason", "trying to skip re-review"])
+    r_skip_after_ad = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: try skip on T2", "--skip-external-review", "--skip-reason", "trying to skip re-review", *SKIP_HUMAN_E2E])
     assert_eq(r_skip_after_ad.returncode, 2, "sticky EXT_RE_REVIEW_REQUIRED forbids --skip-external-review on T2 after prior ADOPTED")
 
     assert_eq(run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t2, "--reviewer", "claude", "--verdict", "APPROVED"]).returncode, 0, "record g2 claude APPROVED on T2")
@@ -166,15 +166,15 @@ def _test_ext_review_commit_gate(tmp_root):
     fill_slots(p2_regoal["HANDOFF_FOCUSED"], "G1: verified fixed")
     assert_eq(run([TRIAD, "check-handoff", "--ledger", ledger]).returncode, 0, "regoal check-handoff")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "regoal verify-ro")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: stale approved after regoal"]).returncode, 2, "prepare-cr --goal invalidates prior APPROVED via ro_fp binding")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: stale approved after regoal", *SKIP_HUMAN_E2E]).returncode, 2, "prepare-cr --goal invalidates prior APPROVED via ro_fp binding")
 
     assert_eq(run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t2, "--reviewer", "codex", "--verdict", "CHANGES_REQUIRED", "--disposition", "VETOED", "--reason", "low-ROI nit"]).returncode, 0, "record fresh codex VETOED with reason")
-    r_miss_cl = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: only codex cleared"])
+    r_miss_cl = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: only codex cleared", *SKIP_HUMAN_E2E])
     assert_true(r_miss_cl.returncode == 2 and "claude" in r_miss_cl.stderr and "prior ADOPTED reviewer" in r_miss_cl.stderr, "commit blocks when another reviewer cleared T2 but prior ADOPTED reviewer (claude) has not cleared T2")
     assert_eq(run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t2, "--reviewer", "claude", "--verdict", "APPROVED"]).returncode, 0, "record fresh claude APPROVED after regoal")
-    r_stray2 = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: stray reason after approved", "--skip-reason", "unexpected"])
+    r_stray2 = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: stray reason after approved", "--skip-reason", "unexpected", *SKIP_HUMAN_E2E])
     assert_true(r_stray2.returncode == 2 and "--skip-reason requires --skip-external-review" in r_stray2.stderr, "stray --skip-reason still blocked even after APPROVED reviews")
-    r_ok_kv = run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: dry kv"])
+    r_ok_kv = run([TRIAD, "commit", "--ledger", ledger, "--dry-run", "-m", "feat: dry kv", *SKIP_HUMAN_E2E])
     assert_true(r_ok_kv.returncode == 0 and "EXT_REVIEW_GATE=cleared:claude,codex" in r_ok_kv.stdout, "non-JSON dry-run emits flat scalar EXT_REVIEW_GATE")
 
     scripts_dir = os.path.dirname(TRIAD)
@@ -201,7 +201,7 @@ def _test_ext_review_commit_gate(tmp_root):
     try:
         with contextlib.redirect_stderr(err_buf):
             try:
-                _tc_mod.cmd_commit(argparse.Namespace(ledger=ledger, message="feat: midflight race", skip_external_review=False, skip_reason="", dry_run=False, json=True))
+                _tc_mod.cmd_commit(argparse.Namespace(ledger=ledger, message="feat: midflight race", skip_external_review=False, skip_reason="", skip_human_e2e="offline race test", dry_run=False, json=True))
                 raise AssertionError("FAIL: cmd_commit should have blocked on mid-flight ADOPTED under ledger_lock")
             except SystemExit as exc:
                 assert_eq(exc.code, 2, "mid-flight ADOPTED injected after load_state is caught by locked re-check in cmd_commit")
@@ -223,7 +223,7 @@ def _test_ext_review_commit_gate(tmp_root):
     assert_eq(run(["git", "-C", wt, "config", "core.hooksPath", c_hooks]).returncode, 0, "install pre-commit barrier hook for active-commit lock test")
     p_cm = p_late = None
     try:
-        p_cm = subprocess.Popen([sys.executable, "-B", TRIAD, "commit", "--ledger", ledger, "-m", "feat: ext gate passed", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p_cm = subprocess.Popen([sys.executable, "-B", TRIAD, "commit", "--ledger", ledger, "-m", "feat: ext gate passed", *SKIP_HUMAN_E2E, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for _ in range(300):
             if os.path.exists(c_started):
                 break
@@ -364,7 +364,7 @@ def _test_verify_retry_and_bom_and_hook_rollback(tmp_root):
     os.chmod(pc_hook, 0o755)
     assert_eq(run(["git", "-C", wt, "config", "core.hooksPath", hooks_dir]).returncode, 0, "install snapshot-failing pre-commit hook")
     try:
-        r_hc = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: hook breaks post-commit snapshot"])
+        r_hc = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: hook breaks post-commit snapshot", *SKIP_HUMAN_E2E])
         assert_true(os.path.lexists(hook_entry), "pre-commit hook created snapshot-blocking entry in worktree")
         assert_eq(r_hc.returncode, 4, "post-commit snapshot failure triggers guarded soft-reset and exits 4")
         assert_eq(run(["git", "-C", wt, "rev-parse", "HEAD"]).stdout.strip(), init["WORKTREE_BASE_SHA"], "post-commit snapshot failure soft-reset HEAD back to WORKTREE_BASE_SHA")
@@ -402,7 +402,7 @@ def _test_sha256_tree_binding(tmp_root):
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "sha256 verify-ro")
     assert_eq(run([TRIAD, "verify", "--qa", "--record-only", "--ledger", ledger, "--tree", t64, "--name", "ext-qa", "--status", "VERIFIED", "--summary", "sha256 qa ok"]).returncode, 0, "verify --qa accepts 64-char SHA-256 --tree")
     assert_eq(run([TRIAD, "record-ext-review", "--ledger", ledger, "--tree", t64, "--reviewer", "claude", "--verdict", "APPROVED"]).returncode, 0, "record-ext-review accepts 64-char SHA-256 --tree")
-    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: sha256 commit"]).returncode, 0, "commit succeeds on SHA-256 repo with 64-char --tree receipts")
+    assert_eq(run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: sha256 commit", *SKIP_HUMAN_E2E]).returncode, 0, "commit succeeds on SHA-256 repo with 64-char --tree receipts")
     assert_eq(run([TRIAD, "cleanup", "--ledger", ledger, "--skip-ledger", "--bind-branch", "feat/v32-sha256"]).returncode, 0, "cleanup sha256 worktree")
 
 

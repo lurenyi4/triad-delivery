@@ -59,6 +59,8 @@ def validate_verify_args(args, is_qa):
             fail("--repro cannot be combined with --record-only, --status, or --e2e")
         if not cmd_tokens:
             fail("provide a failing reproduction command after '--' when using --repro")
+    elif args.e2e and args.record_only:
+        fail("--e2e requires a real command after '--' (cannot combine --e2e with --record-only); use Step 4 'prepare-human-e2e'/'record-human-e2e' or '--qa' for interactive/external verification")
     elif args.record_only:
         if not args.status:
             fail("--record-only requires --status VERIFIED|INCONCLUSIVE|NOT_VERIFIED")
@@ -112,19 +114,7 @@ def receipt_kind(r):
     if r.get("mode") == "repro":
         return "repro"
     k = r.get("kind")
-    return k if k in ("e2e", "qa") else "check"
-
-
-def receipts_for_tree(ledger_dir, tree_sha, pre_build_gen=None):
-    if not tree_sha:
-        return []
-    return [
-        r for r in load_receipts(ledger_dir)
-        if isinstance(r, dict)
-        and r.get("tree") == tree_sha
-        and receipt_kind(r) != "repro"
-        and (pre_build_gen is None or r.get("pre_build_gen", 0) == pre_build_gen)
-    ]
+    return k if k in ("e2e", "qa", "human_e2e") else "check"
 
 
 def invalidate_receipts_for_tree(ledger_dir, tree_sha, pre_build_gen=None):
@@ -136,7 +126,7 @@ def invalidate_receipts_for_tree(ledger_dir, tree_sha, pre_build_gen=None):
         if not (
             isinstance(r, dict)
             and r.get("tree") == tree_sha
-            and receipt_kind(r) not in ("repro", "qa")
+            and receipt_kind(r) not in ("repro", "qa", "human_e2e")
             and (pre_build_gen is None or r.get("pre_build_gen", 0) == pre_build_gen)
         )
     ]
@@ -170,14 +160,77 @@ def _failing_receipts(cur):
     return bad
 
 
-def classify_receipts(ledger_dir, tree_sha, e2e_policy="local_e2e", stage="final", pre_build_gen=None, qa_required=False):
+def _superseded_by_verified(h_items, disp_idx, start_idx, surface, require_diff_tree="", exclude_epoch=None):
+    surf = (surface or "").lower()
+    for v_idx, v_rec in enumerate(h_items):
+        if v_idx <= start_idx or v_rec.get("status") != "VERIFIED":
+            continue
+        if disp_idx.get(v_rec.get("journey_id"), v_idx) <= start_idx:
+            continue
+        if require_diff_tree and v_rec.get("tree", "") == require_diff_tree:
+            continue
+        if exclude_epoch and (v_rec.get("tree", ""), v_rec.get("ro_fp", "")) == exclude_epoch:
+            continue
+        if surf and (v_rec.get("surface") or "").lower() != surf:
+            continue
+        return True
+    return False
+
+
+def evaluate_human_e2e(all_items, tree_sha, ro_fp="", human_e2e_required=False):
+    """Single source of truth for append-only Step 4 Human-E2E journey lifecycle across status, commit, and ledger."""
+    h_items = [r for r in all_items if isinstance(r, dict) and receipt_kind(r) == "human_e2e"]
+    dispatches = [r for r in h_items if r.get("status") == "DISPATCHED" and r.get("journey_id")]
+    outcomes = [r for r in h_items if r.get("status") in ("VERIFIED", "NOT_VERIFIED", "INCONCLUSIVE")]
+    closed_ids = {r.get("journey_id") for r in outcomes if r.get("journey_id")}
+    has_prior_fail = bool(human_e2e_required) or any(r.get("status") == "NOT_VERIFIED" for r in outcomes)
+    tree_outcomes = [r for r in outcomes if tree_sha and r.get("tree") == tree_sha]
+    tainted = [r for r in tree_outcomes if r.get("status") == "NOT_VERIFIED"]
+    disp_idx = {r.get("journey_id"): idx for idx, r in enumerate(h_items) if r.get("status") == "DISPATCHED" and r.get("journey_id")}
+    open_dispatches = [
+        r for r in dispatches
+        if tree_sha and ro_fp and r.get("tree") == tree_sha and r.get("ro_fp") == ro_fp and r.get("journey_id") not in closed_ids
+    ]
+    open_ids = {r.get("journey_id") for r in open_dispatches}
+    unmet = []
+    for idx, r in enumerate(h_items):
+        st_val, surf = r.get("status"), r.get("surface", "")
+        if st_val == "NOT_VERIFIED":
+            if not _superseded_by_verified(h_items, disp_idx, idx, surf, require_diff_tree=r.get("tree", "")):
+                unmet.append(r)
+        elif st_val == "INCONCLUSIVE":
+            if not _superseded_by_verified(h_items, disp_idx, idx, surf):
+                unmet.append(r)
+        elif st_val == "DISPATCHED" and r.get("journey_id") and r.get("journey_id") not in closed_ids and r.get("journey_id") not in open_ids:
+            if not _superseded_by_verified(h_items, disp_idx, idx, surf, exclude_epoch=(r.get("tree", ""), r.get("ro_fp", ""))):
+                unmet.append(r)
+    tree_incs = [r for r in unmet if r.get("status") == "INCONCLUSIVE" and tree_sha and r.get("tree") == tree_sha]
+    unresolved_inc = tree_incs[-1] if tree_incs else None
+    matching = [r for r in tree_outcomes if ro_fp and r.get("ro_fp") == ro_fp]
+    verified = (
+        [r for r in matching if r.get("status") == "VERIFIED"]
+        if (not tainted and not open_dispatches and not unmet and matching and matching[-1].get("status") == "VERIFIED")
+        else []
+    )
+    return {
+        "all": h_items, "dispatches": dispatches, "outcomes": outcomes, "closed_ids": closed_ids,
+        "tree_human": tree_outcomes, "matching": matching, "tainted": tainted,
+        "unresolved_inconclusive": unresolved_inc, "open_dispatches": open_dispatches,
+        "unmet_obligations": unmet, "verified": verified, "has_prior_fail": has_prior_fail,
+    }
+
+
+def classify_receipts_detail(
+    ledger_dir, tree_sha, e2e_policy="local_e2e", stage="final", pre_build_gen=None,
+    qa_required=False, ro_fp="", human_e2e_waived=False, human_e2e_required=False,
+):
     all_items = load_receipts(ledger_dir)
     cur = [
         r for r in all_items
         if tree_sha
         and isinstance(r, dict)
         and r.get("tree") == tree_sha
-        and receipt_kind(r) != "repro"
+        and receipt_kind(r) not in ("repro", "human_e2e")
         and (pre_build_gen is None or r.get("pre_build_gen", 0) == pre_build_gen)
     ]
     bad = _failing_receipts(cur)
@@ -193,73 +246,144 @@ def classify_receipts(ledger_dir, tree_sha, e2e_policy="local_e2e", stage="final
             if r.get("status") == "NOT_VERIFIED" and id(r) not in bad_ids:
                 bad.append(r)
                 bad_ids.add(id(r))
+    he = evaluate_human_e2e(all_items, tree_sha, ro_fp=ro_fp, human_e2e_required=human_e2e_required)
     if stage == "final":
         for r in latest_tree_qa.values():
             if r.get("status") != "VERIFIED" and id(r) not in bad_ids:
                 bad.append(r)
                 bad_ids.add(id(r))
+        for r in he["tainted"]:
+            if id(r) not in bad_ids:
+                bad.append(r)
+                bad_ids.add(id(r))
+        if he["unresolved_inconclusive"] is not None and id(he["unresolved_inconclusive"]) not in bad_ids:
+            bad.append(he["unresolved_inconclusive"])
+            bad_ids.add(id(he["unresolved_inconclusive"]))
+    else:
+        for r in he["tainted"]:
+            if id(r) not in bad_ids:
+                bad.append(r)
+                bad_ids.add(id(r))
     has_e2e = any(receipt_kind(r) == "e2e" for r in cur)
     has_qa = any(receipt_kind(r) == "qa" and r.get("status") == "VERIFIED" for r in cur)
+    has_human = bool(he["verified"])
     need_qa = (e2e_policy == "deferred_qa") or bool(qa_required) or has_any_qa
+    waivable = (not he["has_prior_fail"]) and (not he["open_dispatches"]) and (not he["unmet_obligations"])
+    need_human = (stage == "final") and not (bool(human_e2e_waived) and waivable)
     if bad:
-        status = "INCONCLUSIVE"
-    elif not cur:
-        status = "PENDING"
-    elif stage == "final" and need_qa and not has_qa:
-        status = "PENDING"
-    elif e2e_policy in ("waived", "deferred_qa"):
-        status = "VERIFIED"
-    else:
-        status = "VERIFIED" if (has_e2e or (stage == "final" and has_qa)) else "PENDING"
+        return cur, bad, "INCONCLUSIVE", "bad", he
+    if stage == "final" and need_qa and not has_qa:
+        return cur, bad, "PENDING", "qa", he
+    if need_human and not has_human:
+        return cur, bad, "PENDING", "human_e2e", he
+    if not cur and not (stage == "final" and has_human):
+        return cur, bad, "PENDING", "empty", he
+    if e2e_policy in ("waived", "deferred_qa") or has_e2e or (stage == "final" and (has_qa or has_human)):
+        return cur, bad, "VERIFIED", "", he
+    return cur, bad, "PENDING", "e2e", he
+
+
+def classify_receipts(
+    ledger_dir, tree_sha, e2e_policy="local_e2e", stage="final", pre_build_gen=None,
+    qa_required=False, ro_fp="", human_e2e_waived=False, human_e2e_required=False,
+):
+    cur, bad, status, _, _ = classify_receipts_detail(
+        ledger_dir, tree_sha, e2e_policy=e2e_policy, stage=stage, pre_build_gen=pre_build_gen,
+        qa_required=qa_required, ro_fp=ro_fp, human_e2e_waived=human_e2e_waived,
+        human_e2e_required=human_e2e_required,
+    )
     return cur, bad, status
 
 
-def derive_verify_status(ledger_dir, tree_sha, e2e_policy="local_e2e", pre_build_gen=None, qa_required=False):
-    _, _, status = classify_receipts(
-        ledger_dir, tree_sha, e2e_policy=e2e_policy, stage="final", pre_build_gen=pre_build_gen, qa_required=qa_required,
+def derive_verify_status(
+    ledger_dir, tree_sha, e2e_policy="local_e2e", pre_build_gen=None,
+    qa_required=False, ro_fp="", human_e2e_waived=False, human_e2e_required=False,
+):
+    _, _, status, _, _ = classify_receipts_detail(
+        ledger_dir, tree_sha, e2e_policy=e2e_policy, stage="final", pre_build_gen=pre_build_gen,
+        qa_required=qa_required, ro_fp=ro_fp, human_e2e_waived=human_e2e_waived,
+        human_e2e_required=human_e2e_required,
     )
     return status
 
 
-def check_blocking_receipts(
-    ledger_dir, tree_sha, allow_no_verify=False, e2e_policy="local_e2e", stage="pre_cr", pre_build_gen=None, qa_required=False
-):
-    cur, bad, status = classify_receipts(
-        ledger_dir, tree_sha, e2e_policy=e2e_policy, stage=stage, pre_build_gen=pre_build_gen, qa_required=qa_required,
+def check_blocking_receipts(ledger_dir, tree_sha, allow_no_verify=False, e2e_policy="local_e2e", stage="pre_cr", pre_build_gen=None):
+    """Enforce Step 2 pre-CR verification receipts (Step 5 final commit gate uses evaluate_final_commit_gate)."""
+    if stage != "pre_cr":
+        fail(f"check_blocking_receipts only supports stage='pre_cr' (got {stage!r}); use evaluate_final_commit_gate for final checks")
+    cur, bad, status, _, _ = classify_receipts_detail(
+        ledger_dir, tree_sha, e2e_policy=e2e_policy, stage="pre_cr", pre_build_gen=pre_build_gen,
     )
     if bad:
         desc = ", ".join(f"{r.get('name', '?')}={r.get('status', '?')}(rc={r.get('exit_code', '?')})" for r in bad)
-        fail(
-            f"blocking verification receipt(s) not VERIFIED for current tree: {desc}. "
-            "Fix and re-verify, or pause as Pending Verification."
-        )
+        fail(f"blocking verification receipt(s) not VERIFIED for current tree: {desc}. Fix and re-verify, or pause as Pending Verification.")
+    short = tree_sha[:12] if tree_sha else "<unset>"
     if not cur and not allow_no_verify:
-        short = tree_sha[:12] if tree_sha else "<unset>"
-        fail(
-            f"no VERIFIED receipt recorded for TREE_PRE_BUILD ({short}); "
-            "run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' first "
-            "(or pass --allow-no-verify only for justified exceptions)."
-        )
-    if stage == "final" and status != "VERIFIED" and (
-        e2e_policy == "deferred_qa"
-        or qa_required
-        or any(isinstance(r, dict) and receipt_kind(r) == "qa" for r in load_receipts(ledger_dir))
-    ):
-        short = tree_sha[:12] if tree_sha else "<unset>"
-        reason = "deferred external QA acceptance" if e2e_policy == "deferred_qa" else "required external QA retest/acceptance"
-        fail(
-            f"{reason} incomplete for TREE_PRE_BUILD ({short}); "
-            "run Step 4 external QA on frozen REVIEWED_TREE and record "
-            "'scripts/triad verify --qa --record-only --ledger <LEDGER_DIR> --name <label> --tree <REVIEWED_TREE> --status VERIFIED --summary ...' before committing."
-        )
+        fail(f"no VERIFIED receipt recorded for TREE_PRE_BUILD ({short}); run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' first (or pass --allow-no-verify only for justified exceptions).")
     if (cur or not allow_no_verify) and status != "VERIFIED":
-        short = tree_sha[:12] if tree_sha else "<unset>"
-        fail(
-            f"no VERIFIED E2E receipt recorded for TREE_PRE_BUILD ({short}); "
-            "run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' before code review "
-            "(or pass --defer-e2e-to-qa for staging/deployed services / --allow-no-e2e for non-E2E exceptions)."
-        )
+        fail(f"no VERIFIED E2E receipt recorded for TREE_PRE_BUILD ({short}); run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' before code review (or pass --defer-e2e-to-qa for staging/deployed services / --allow-no-e2e for non-E2E exceptions).")
     return cur
+
+
+def _fmt_obligations(items):
+    return ", ".join(f"{r.get('journey_id') or r.get('name', '?')}({r.get('surface') or '?'}:{r.get('status', '?')})" for r in items)
+
+
+def evaluate_final_commit_gate(
+    ledger_dir, tree_sha, reviewed_tree="", allow_no_verify=False, e2e_policy="local_e2e",
+    pre_build_gen=None, qa_required=False, ro_fp="", human_e2e_required=False, skip_human_e2e=None,
+):
+    """Single-source final commit/ledger gate unifying Step 2 receipts, External QA, and Step 4 Human-E2E."""
+    skip_req = skip_human_e2e is not None
+    cur, bad, status, gap, he = classify_receipts_detail(
+        ledger_dir, tree_sha, e2e_policy=e2e_policy, stage="final", pre_build_gen=pre_build_gen,
+        qa_required=qa_required, ro_fp=ro_fp, human_e2e_waived=skip_req, human_e2e_required=human_e2e_required,
+    )
+    short = (reviewed_tree or tree_sha)[:12] if (reviewed_tree or tree_sha) else "<unset>"
+    out = {"ok": False, "block_code": "", "block_message": "", "ledger_status": status, "he": he, "he2e_info": None}
+
+    def _blk(code, msg):
+        out["block_code"], out["block_message"] = code, msg
+        return out
+
+    non_human_bad = [r for r in bad if receipt_kind(r) != "human_e2e"]
+    if non_human_bad:
+        desc = ", ".join(f"{r.get('name', '?')}={r.get('status', '?')}(rc={r.get('exit_code', '?')})" for r in non_human_bad)
+        return _blk("blocking_receipt", f"blocking verification receipt(s) not VERIFIED for current tree: {desc}. Fix and re-verify, or pause as Pending Verification.")
+    if he["tainted"]:
+        ids = ", ".join(r.get("journey_id") or r.get("name", "?") for r in he["tainted"])
+        return _blk("human_e2e_tainted", f"Human-E2E NOT_VERIFIED ({ids}) permanently taints REVIEWED_TREE ({short}); fix the broken chain (producing a new tree) -> Step 2+3 -> fresh 'prepare-human-e2e' + 'record-human-e2e' before committing.")
+    if he["unresolved_inconclusive"] is not None:
+        inc_id = he["unresolved_inconclusive"].get("journey_id", "?")
+        return _blk("human_e2e_inconclusive", f"latest Human-E2E journey ({inc_id}) is INCONCLUSIVE on REVIEWED_TREE ({short}); run a fresh 'prepare-human-e2e' + blank-context subagent + 'record-human-e2e' before committing.")
+    if gap == "qa":
+        if not cur and not allow_no_verify and e2e_policy != "deferred_qa":
+            return _blk("no_receipt", f"no VERIFIED receipt recorded for TREE_PRE_BUILD ({short}); run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' first (or pass --allow-no-verify only for justified exceptions).")
+        reason = "deferred external QA acceptance" if e2e_policy == "deferred_qa" else "required external QA retest/acceptance"
+        return _blk("qa_incomplete", f"{reason} incomplete for TREE_PRE_BUILD ({short}); run Step 4 external QA on frozen REVIEWED_TREE and record 'scripts/triad verify --qa --record-only --ledger <LEDGER_DIR> --name <label> --tree <REVIEWED_TREE> --status VERIFIED --summary ...' before committing.")
+    if he["open_dispatches"]:
+        ids = ", ".join(d.get("journey_id", "?") for d in he["open_dispatches"])
+        return _blk("human_e2e_open", f"active Human-E2E dispatch ({ids}) is still open on REVIEWED_TREE ({short}); record its result with 'scripts/triad record-human-e2e' (waiving an in-flight dispatch via --skip-human-e2e is forbidden).")
+    if he["unmet_obligations"]:
+        desc = _fmt_obligations(he["unmet_obligations"])
+        return _blk("human_e2e_retest_required", f"unmet Human-E2E surface obligation(s) ({desc}) forbids --skip-human-e2e (--skip-human-e2e is forbidden); run fresh matching-surface 'prepare-human-e2e' + 'record-human-e2e' VERIFIED on REVIEWED_TREE ({short}).")
+    if he["verified"]:
+        he2e_info = {"cleared": [r.get("journey_id") or r.get("name", "human-e2e") for r in he["verified"]], "skipped": False, "skip_reason": "", "retest_required": he["has_prior_fail"]}
+    elif skip_req:
+        if he["has_prior_fail"]:
+            return _blk("human_e2e_skip_forbidden", "prior NOT_VERIFIED Human-E2E locked task-level retest obligation; --skip-human-e2e is forbidden. Run fresh 'prepare-human-e2e' + blank-context subagent + 'record-human-e2e' on the fixed REVIEWED_TREE.")
+        reason = skip_human_e2e.strip()
+        if not reason or any(ch in reason for ch in ("\r", "\n")):
+            return _blk("human_e2e_skip_invalid", "--skip-human-e2e requires a non-empty single-line reason (no CR/LF) explaining why no interactive human journey applies")
+        he2e_info = {"cleared": [], "skipped": True, "skip_reason": reason, "retest_required": False}
+    else:
+        return _blk("human_e2e_missing", "Blank-context Human-E2E acceptance has not been recorded for REVIEWED_TREE. Run Step 4 'scripts/triad prepare-human-e2e --ledger <LEDGER_DIR> --outcome \"...\" --entry \"...\"' -> fresh blank subagent -> 'verify-ro' -> 'record-human-e2e --tree <REVIEWED_TREE>', or pass '--skip-human-e2e \"<reason>\"' ONLY for non-interactive changes with user approval.")
+    if gap == "empty" and not allow_no_verify:
+        return _blk("no_receipt", f"no VERIFIED receipt recorded for TREE_PRE_BUILD ({short}); run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' first (or pass --allow-no-verify only for justified exceptions).")
+    if gap == "e2e" and (cur or not allow_no_verify):
+        return _blk("no_e2e", f"no VERIFIED E2E receipt recorded for TREE_PRE_BUILD ({short}); run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' before code review (or pass --defer-e2e-to-qa for staging/deployed services / --allow-no-e2e for non-E2E exceptions).")
+    out["ok"], out["he2e_info"] = True, he2e_info
+    return out
 
 
 def _artifact_forbidden_roots(ledger_dir, st):

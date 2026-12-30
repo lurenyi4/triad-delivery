@@ -7,7 +7,7 @@ import os
 import shutil
 import sys
 
-from test_helpers import CAN_SYMLINK, FALSE_CMD, REAL_SKILL, SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, git_commit, make_dir_link, rm_dir_link, run
+from test_helpers import CAN_SYMLINK, FALSE_CMD, REAL_SKILL, SCRIPTS, TRIAD, TRUE_CMD, assert_eq, assert_true, complete_human_e2e, git_commit, make_dir_link, rm_dir_link, run
 
 
 def run_hygiene_matrix(wt, ledger, allowed):
@@ -393,6 +393,8 @@ def run_v23_feedforward_and_escapes_tests(tmp_root):
     pb_u = json.loads(run([TRIAD, "pre-build", "--ledger", ff_init["LEDGER_DIR"], "--json"]).stdout)
     assert_eq(run([TRIAD, "verify", "--ledger", ff_init["LEDGER_DIR"], "--e2e", "--name", "u-ok", "--", *TRUE_CMD]).returncode, 0, "verify --e2e on uncommitted task")
     r_p_r1 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ff_init["LEDGER_DIR"], "--scope", "full", "--json"]).stdout)
+    assert_eq(run([TRIAD, "verify-ro", "--ledger", ff_init["LEDGER_DIR"]]).returncode, 0, "verify-ro before uncommitted commit-sha checks")
+    complete_human_e2e(ff_init["LEDGER_DIR"], r_p_r1["REVIEWED_TREE"])
     r_raw_tree = run([TRIAD, "record-ledger", "--ledger", ff_init["LEDGER_DIR"], "--ledger-file", ff_ledger, "--commit-sha", pb_u["TREE_PRE_BUILD"], "--verify-status", "VERIFIED"])
     assert_eq(r_raw_tree.returncode, 2, "uncommitted task rejects raw tree SHA as --commit-sha")
     assert_true("not a valid commit" in r_raw_tree.stderr, "raw tree SHA rejected specifically by ^{commit} check")

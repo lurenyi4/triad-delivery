@@ -38,6 +38,7 @@ _triad_state = importlib.import_module(f"{_PKG}.triad_state")
 _triad_verify = importlib.import_module(f"{_PKG}.triad_verify")
 _triad_review = importlib.import_module(f"{_PKG}.triad_review")
 _triad_ext = importlib.import_module(f"{_PKG}.triad_ext")
+_triad_human_e2e = importlib.import_module(f"{_PKG}.triad_human_e2e")
 _triad_brainstorm = importlib.import_module(f"{_PKG}.triad_brainstorm")
 _triad_cleanup = importlib.import_module(f"{_PKG}.triad_cleanup")
 _triad_ledger = importlib.import_module(f"{_PKG}.triad_ledger")
@@ -55,6 +56,8 @@ cmd_next_gpt_cycle = _triad_review.cmd_next_gpt_cycle
 cmd_prepare_cr = _triad_review.cmd_prepare_cr
 cmd_verify_ro = _triad_review.cmd_verify_ro
 cmd_record_ext_review = _triad_ext.cmd_record_ext_review
+cmd_prepare_human_e2e = _triad_human_e2e.cmd_prepare_human_e2e
+cmd_record_human_e2e = _triad_human_e2e.cmd_record_human_e2e
 INIT_SH, active_e2e_policy, clean_git_env = _triad_state.INIT_SH, _triad_state.active_e2e_policy, _triad_state.clean_git_env
 emit_kv_or_json, fail, ledger_lock = _triad_state.emit_kv_or_json, _triad_state.fail, _triad_state.ledger_lock
 load_state, norm_rc, parse_kv_lines = _triad_state.load_state, _triad_state.norm_rc, _triad_state.parse_kv_lines
@@ -158,11 +161,12 @@ def cmd_init(args):
         "ext_round": 1, "round": 1, "batch": "", "last_prepared_round": 0, "local_closing_round": 0, "local_closing_limit": _triad_state.MAX_LOCAL_AUTO_ROUNDS,
         "prepared_rounds": [], "pre_build_gen": 0, "verify_started": False, "tree_pre_build": "",
         "allow_no_verify_tree": "", "allow_no_e2e_tree": "", "e2e_policy": "", "e2e_policy_tree": "",
-        "qa_required": False, "verified_fp_file": "", "verified_tree": "",
+        "qa_required": False, "human_e2e_required": False, "verified_fp_file": "", "verified_tree": "",
         "pre_fix_tree": "", "pre_fix_consumed_tree": "", "gpt_base_tree": "", "gpt_handoff_trees": [],
         "ro_fp_before_file": "", "reviewed_tree": "", "last_reviewed_tree": "", "ro_verified_tree": "",
         "ledger_recorded": False, "goal_ref": goal_ref, "repo_mode": args.repo_mode,
         "input_full_dir": "", "input_focused_dir": "", "input_onto_dir": "", "input_ext_goal_dir": "",
+        "human_e2e_skip_tree": "", "human_e2e_skip_ro_fp": "", "human_e2e_skip_reason": "",
         "input_brainstorm_dir": "", "ext_reviews": [],
         "commit_sha": "", "temp_dirs": [], "extra_files": [],
     }
@@ -202,6 +206,7 @@ def cmd_init(args):
 def cmd_status(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
+    he2e_status, he2e_hf, he2e_req = _triad_human_e2e.human_e2e_status_info(ledger_dir, st, st.get("reviewed_tree") or "", ro_fp=st.get("ro_fp_before_file") or "")
     summary = {
         "LEDGER_DIR": st["ledger_dir"],
         "TASK_SLUG": st["task_slug"],
@@ -236,6 +241,9 @@ def cmd_status(args):
         "INPUT_FOCUSED_DIR": st.get("input_focused_dir") or "",
         "INPUT_ONTO_DIR": st.get("input_onto_dir") or "",
         "HANDOFF_EXTERNAL_GOAL": (os.path.join(st["input_ext_goal_dir"], "external-goal.md") if st.get("input_ext_goal_dir") else ""),
+        "HANDOFF_HUMAN_E2E": he2e_hf,
+        "HUMAN_E2E_STATUS": he2e_status,
+        "HUMAN_E2E_REQUIRED": he2e_req,
         "EXT_REVIEWS": _triad_ext.format_ext_reviews_summary(st, st.get("reviewed_tree") or "", ro_fp=st.get("ro_fp_before_file") or ""),
         "EXT_RE_REVIEW_REQUIRED": _triad_ext.has_adopted_history(st),
         "HANDOFF_BRAINSTORM": (os.path.join(st["input_brainstorm_dir"], "brainstorm-direction.md") if st.get("input_brainstorm_dir") else ""),
@@ -383,11 +391,32 @@ def build_parser():
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_record_ext_review)
 
+    sp = sub.add_parser("prepare-human-e2e", help="Emit zero-anchor blank-context Human-E2E journey handoff bound to frozen REVIEWED_TREE.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--outcome", required=True, help="User-observable end-to-end outcome to verify (black-box, no source paths).")
+    sp.add_argument("--entry", required=True, help="Public human entrypoint(s) e.g. Web URL, CLI command, chat/plugin trigger, app name.")
+    sp.add_argument("--env", default="", help="Optional test environment, account, and safety/cleanup boundary.")
+    sp.add_argument("--surface", choices=["browser", "cli", "gui", "multi-surface"], default="multi-surface")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_prepare_human_e2e)
+
+    sp = sub.add_parser("record-human-e2e", help="Validate structured human-e2e/v1 report and record Step 4 Human-E2E receipt on frozen REVIEWED_TREE.")
+    sp.add_argument("--ledger", default="")
+    sp.add_argument("--tree", required=True, help="Exact 40/64-char REVIEWED_TREE SHA tested by the blank-context Human-E2E subagent.")
+    sp.add_argument("--report", default="", help="Report file path outside worktree (defaults to active prepare-human-e2e REPORT_PATH).")
+    sp.add_argument("--name", default="human-e2e", help="Short receipt label (default: human-e2e).")
+    sp.add_argument("--status", choices=["VERIFIED", "NOT_VERIFIED", "INCONCLUSIVE"], default="", help="Optional status cross-check against report VERDICT.")
+    sp.add_argument("--summary", default="", help="Optional short summary override.")
+    sp.add_argument("--artifact", default="", help="Optional persistent proof artifact path outside worktree, ledger, and temp dirs.")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_record_human_e2e)
+
     sp = sub.add_parser("commit", help="Commit exact reviewed tree via commit-reviewed-tree.sh (exit 4 = hook rewrite).")
     sp.add_argument("--ledger", default="")
     sp.add_argument("-m", "--message", required=True)
     sp.add_argument("--skip-external-review", action="store_true", help="Waive Step 4 external review receipt requirement (only with explicit user approval; forbidden when any finding is ADOPTED).")
     sp.add_argument("--skip-reason", default="", help="Required non-empty reason when --skip-external-review is set.")
+    sp.add_argument("--skip-human-e2e", default=None, metavar="REASON", help="Waive Step 4 Human-E2E gate with single-line reason ONLY for non-interactive changes (forbidden after NOT_VERIFIED).")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_commit)

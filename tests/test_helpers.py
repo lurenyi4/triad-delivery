@@ -22,6 +22,8 @@ _COMPAT_SPEC.loader.exec_module(_COMPAT)
 IS_LINK_OR_REPARSE = _COMPAT.is_link_or_reparse
 TRUE_CMD = [sys.executable, "-c", "pass"]
 FALSE_CMD = [sys.executable, "-c", "raise SystemExit(1)"]
+SKIP_HUMAN_E2E = ("--skip-human-e2e", "offline test")
+SKIP_BOTH = ("--skip-external-review", "--skip-reason", "offline test", "--skip-human-e2e", "offline test")
 _BASH_CACHE = None
 
 
@@ -111,3 +113,34 @@ def fill_slots(
     txt = re.sub(r"<!--\s*FILL:.*?-->", replacement, txt, flags=re.S)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(txt)
+
+
+def write_human_e2e_report(path, journey_id, verdict="VERIFIED", surface="cli", entry="demo-cli --help"):
+    txt = (
+        "REPORT_SCHEMA: human-e2e/v1\n"
+        f"JOURNEY_ID: {journey_id}\n"
+        f"SURFACE: {surface}\n"
+        f"ENTRYPOINT: {entry}\n"
+        "BUILD_OR_ENV: local-test\n"
+        "CHAIN:\n"
+        "1. [Action] Invoke public entrypoint cold -> [Observed] Help and ready state rendered\n"
+        "2. [Action] Run primary user flow -> [Observed] Expected end-state created\n"
+        "READBACK: Re-queried public surface and observed persisted end-state\n"
+        "EVIDENCE: stdout captured status=OK\n"
+        "NOT_CHECKED: Extreme concurrency and network outages\n"
+        f"VERDICT: {verdict}\n"
+    )
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(txt)
+    return path
+
+
+def complete_human_e2e(ledger, tree, surface="cli", entry="demo-cli", outcome="Complete public user flow end to end"):
+    import json
+    p = run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--outcome", outcome, "--entry", entry, "--surface", surface, "--json"])
+    assert_eq(p.returncode, 0, f"prepare-human-e2e succeeds (stderr={p.stderr.strip()})")
+    pdata = json.loads(p.stdout)
+    write_human_e2e_report(pdata["REPORT_PATH"], pdata["JOURNEY_ID"], verdict="VERIFIED", surface=surface, entry=entry)
+    r = run([TRIAD, "record-human-e2e", "--ledger", ledger, "--tree", tree, "--json"])
+    assert_eq(r.returncode, 0, f"record-human-e2e VERIFIED succeeds (stderr={r.stderr.strip()})")
+    return pdata, json.loads(r.stdout)

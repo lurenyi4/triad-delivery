@@ -5,6 +5,7 @@ import shutil
 import sys
 
 from . import anti_anchor, handoffs
+from .human_e2e_contract import verify_open_human_e2e_handoffs
 from .triad_compat import is_link_or_reparse, strip_trailing_sep
 from .triad_receipts import check_blocking_receipts, receipt_kind, repro_receipts, write_sanitized_evidence
 from .triad_state import (
@@ -246,6 +247,8 @@ def cmd_prepare_cr(args):
             cur_st["input_focused_dir"] = in_foc
             cur_st["input_onto_dir"] = in_onto
             cur_st["input_ext_goal_dir"] = in_ext
+            for k in ("human_e2e_skip_tree", "human_e2e_skip_ro_fp", "human_e2e_skip_reason"):
+                cur_st[k] = ""
             if goal_explicit:
                 cur_st["goal_ref"] = goal_ref
             if mode_explicit:
@@ -348,6 +351,7 @@ def cmd_check_handoff(args):
     enforce_frozen_ro(ledger_dir, st)
 
     full_real, ext_real, cur_dirs, full_hf, ext_goal_hf, onto_hf = verify_unanchored_handoffs(ledger_dir, st)
+    verify_open_human_e2e_handoffs(ledger_dir, st)
     in_foc = st.get("input_focused_dir", "")
     foc_hf = ""
     if in_foc:
@@ -389,6 +393,7 @@ def cmd_verify_ro(args):
     if is_link_or_reparse(ro_fp) or not os.path.isfile(ro_fp) or os.path.getsize(ro_fp) == 0 or check_frozen_ro_live(st["worktree_dir"], ro_fp) != 0:
         enforce_frozen_ro(ledger_dir, st, mark_verified=False, capture=False)
     verify_unanchored_handoffs(ledger_dir, st)
+    verify_open_human_e2e_handoffs(ledger_dir, st)
     enforce_frozen_ro(ledger_dir, st, mark_verified=True, capture=False)
 
 

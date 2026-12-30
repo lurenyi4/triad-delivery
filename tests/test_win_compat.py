@@ -8,7 +8,7 @@ import sys
 import time
 
 from test_helpers import (
-    CAN_SYMLINK, REAL_SKILL, SCRIPTS, TRIAD, TRUE_CMD,
+    CAN_SYMLINK, REAL_SKILL, SCRIPTS, SKIP_BOTH, TRIAD, TRUE_CMD,
     assert_eq, assert_true, get_bash, git_commit, make_dir_link, rm_dir_link, run,
 )
 
@@ -150,7 +150,7 @@ def run_win_compat_tests(triad_mod, tmp_root, repo):
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", u_led, "--scope", "full"], env=utf_env).returncode, 0, "prepare-cr succeeds under PYTHONUTF8=0")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", u_led], env=utf_env).returncode, 0, "verify-ro succeeds under PYTHONUTF8=0")
     slash_msg = "/correct: preserve /api/v1 & foo:/bar in commit message"
-    r_cmsg = run([TRIAD, "commit", "--ledger", u_led, "-m", slash_msg, "--skip-external-review", "--skip-reason", "offline utf8 test", "--json"], env=utf_env)
+    r_cmsg = run([TRIAD, "commit", "--ledger", u_led, "-m", slash_msg, *SKIP_BOTH, "--json"], env=utf_env)
     assert_eq(r_cmsg.returncode, 0, f"triad commit preserves leading-slash message (stderr={r_cmsg.stderr.strip()})")
     assert_eq(run(["git", "-C", u_wt, "log", "-1", "--format=%s"]).stdout.strip(), slash_msg, "commit message starting with '/' was not mangled by MSYS2 pathconv")
 
@@ -238,9 +238,9 @@ def run_win_compat_tests(triad_mod, tmp_root, repo):
     assert_eq(run([TRIAD, "verify", "--ledger", g_led, "--e2e", "--name", "glob-e2e", "--", *TRUE_CMD]).returncode, 0, "glob-msg verify")
     assert_eq(run([TRIAD, "prepare-cr", "--ledger", g_led, "--scope", "full"]).returncode, 0, "glob-msg prepare-cr")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", g_led]).returncode, 0, "glob-msg verify-ro")
-    for r_em in (run([TRIAD, "commit", "--ledger", g_led, "-m", "", "--dry-run", "--skip-external-review", "--skip-reason", "test"]), run([TRIAD, "commit", "--ledger", g_led, "-m", "", "--skip-external-review", "--skip-reason", "test"])):
+    for r_em in (run([TRIAD, "commit", "--ledger", g_led, "-m", "", "--dry-run", *SKIP_BOTH]), run([TRIAD, "commit", "--ledger", g_led, "-m", "", *SKIP_BOTH])):
         assert_true(r_em.returncode == 2 and "commit message must be non-empty" in r_em.stderr, "triad commit -m '' exits 2 specifically on empty message")
-    assert_eq(run([TRIAD, "commit", "--ledger", g_led, "-m", "*.py", "--skip-external-review", "--skip-reason", "offline glob test", "--json"], cwd=g_wt).returncode, 0, "triad commit preserves no-space glob message *.py")
+    assert_eq(run([TRIAD, "commit", "--ledger", g_led, "-m", "*.py", *SKIP_BOTH, "--json"], cwd=g_wt).returncode, 0, "triad commit preserves no-space glob message *.py")
     assert_eq(run(["git", "-C", g_wt, "log", "-1", "--format=%s"]).stdout.strip(), "*.py", "commit message *.py was not glob-expanded by MSYS2")
     assert_eq(run([TRIAD, "cleanup", "--ledger", g_led, "--skip-ledger", "--bind-branch", "feat/glob-ok"]).returncode, 0, "cleanup glob-msg worktree")
 
