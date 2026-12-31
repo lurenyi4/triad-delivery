@@ -160,18 +160,42 @@ def _failing_receipts(cur):
     return bad
 
 
-def _superseded_by_verified(h_items, disp_idx, start_idx, surface, require_diff_tree="", exclude_epoch=None):
+def _root_obligations(h_items):
+    parent = {}
+    for r in h_items:
+        jid = r.get("journey_id") or ""
+        if jid and (r.get("retest_of") or jid not in parent):
+            parent[jid] = r.get("retest_of") or ""
+    roots = {}
+    for jid in parent:
+        cur, seen = jid, set()
+        while parent.get(cur) and cur not in seen:
+            seen.add(cur)
+            cur = parent[cur]
+        roots[jid] = cur
+    return roots
+
+
+def _superseded_by_verified(
+    h_items, disp_idx, roots, start_idx, surface, obligation_id,
+    require_diff_tree="", require_tree="", require_ro_fp="",
+):
     surf = (surface or "").lower()
     for v_idx, v_rec in enumerate(h_items):
         if v_idx <= start_idx or v_rec.get("status") != "VERIFIED":
             continue
-        if disp_idx.get(v_rec.get("journey_id"), v_idx) <= start_idx:
+        v_jid = v_rec.get("journey_id") or ""
+        if disp_idx.get(v_jid, v_idx) <= start_idx:
             continue
         if require_diff_tree and v_rec.get("tree", "") == require_diff_tree:
             continue
-        if exclude_epoch and (v_rec.get("tree", ""), v_rec.get("ro_fp", "")) == exclude_epoch:
+        if require_tree and v_rec.get("tree", "") != require_tree:
+            continue
+        if require_ro_fp and v_rec.get("ro_fp", "") != require_ro_fp:
             continue
         if surf and (v_rec.get("surface") or "").lower() != surf:
+            continue
+        if obligation_id and roots.get(v_jid, v_jid) != obligation_id:
             continue
         return True
     return False
@@ -185,8 +209,8 @@ def evaluate_human_e2e(all_items, tree_sha, ro_fp="", human_e2e_required=False):
     closed_ids = {r.get("journey_id") for r in outcomes if r.get("journey_id")}
     has_prior_fail = bool(human_e2e_required) or any(r.get("status") == "NOT_VERIFIED" for r in outcomes)
     tree_outcomes = [r for r in outcomes if tree_sha and r.get("tree") == tree_sha]
-    tainted = [r for r in tree_outcomes if r.get("status") == "NOT_VERIFIED"]
     disp_idx = {r.get("journey_id"): idx for idx, r in enumerate(h_items) if r.get("status") == "DISPATCHED" and r.get("journey_id")}
+    roots = _root_obligations(h_items)
     open_dispatches = [
         r for r in dispatches
         if tree_sha and ro_fp and r.get("tree") == tree_sha and r.get("ro_fp") == ro_fp and r.get("journey_id") not in closed_ids
@@ -194,16 +218,18 @@ def evaluate_human_e2e(all_items, tree_sha, ro_fp="", human_e2e_required=False):
     open_ids = {r.get("journey_id") for r in open_dispatches}
     unmet = []
     for idx, r in enumerate(h_items):
-        st_val, surf = r.get("status"), r.get("surface", "")
-        if st_val == "NOT_VERIFIED":
-            if not _superseded_by_verified(h_items, disp_idx, idx, surf, require_diff_tree=r.get("tree", "")):
+        st_val, surf, jid = r.get("status"), r.get("surface", ""), r.get("journey_id") or ""
+        ob = roots.get(jid, jid)
+        if st_val in ("NOT_VERIFIED", "INCONCLUSIVE") or (st_val == "DISPATCHED" and jid and jid not in closed_ids and jid not in open_ids):
+            if not tree_sha or not ro_fp or not _superseded_by_verified(
+                h_items, disp_idx, roots, idx, surf, ob,
+                require_diff_tree=(r.get("tree", "") if st_val in ("NOT_VERIFIED", "DISPATCHED") else ""),
+                require_tree=tree_sha, require_ro_fp=ro_fp,
+            ):
                 unmet.append(r)
-        elif st_val == "INCONCLUSIVE":
-            if not _superseded_by_verified(h_items, disp_idx, idx, surf):
-                unmet.append(r)
-        elif st_val == "DISPATCHED" and r.get("journey_id") and r.get("journey_id") not in closed_ids and r.get("journey_id") not in open_ids:
-            if not _superseded_by_verified(h_items, disp_idx, idx, surf, exclude_epoch=(r.get("tree", ""), r.get("ro_fp", ""))):
-                unmet.append(r)
+    tainted = [r for r in tree_outcomes if r.get("status") == "NOT_VERIFIED"] + [
+        r for r in unmet if r.get("status") == "DISPATCHED" and tree_sha and r.get("tree") == tree_sha
+    ]
     tree_incs = [r for r in unmet if r.get("status") == "INCONCLUSIVE" and tree_sha and r.get("tree") == tree_sha]
     unresolved_inc = tree_incs[-1] if tree_incs else None
     matching = [r for r in tree_outcomes if ro_fp and r.get("ro_fp") == ro_fp]
@@ -216,7 +242,7 @@ def evaluate_human_e2e(all_items, tree_sha, ro_fp="", human_e2e_required=False):
         "all": h_items, "dispatches": dispatches, "outcomes": outcomes, "closed_ids": closed_ids,
         "tree_human": tree_outcomes, "matching": matching, "tainted": tainted,
         "unresolved_inconclusive": unresolved_inc, "open_dispatches": open_dispatches,
-        "unmet_obligations": unmet, "verified": verified, "has_prior_fail": has_prior_fail,
+        "unmet_obligations": unmet, "verified": verified, "has_prior_fail": has_prior_fail, "roots": roots,
     }
 
 
@@ -235,35 +261,27 @@ def classify_receipts_detail(
     ]
     bad = _failing_receipts(cur)
     bad_ids = {id(r) for r in bad}
-    has_any_qa = False
-    latest_tree_qa = {}
+    def _add_bad(rec):
+        if rec is not None and id(rec) not in bad_ids:
+            bad.append(rec)
+            bad_ids.add(id(rec))
+    has_any_qa, latest_tree_qa = False, {}
     for r in all_items:
         if not isinstance(r, dict) or receipt_kind(r) != "qa":
             continue
         has_any_qa = True
         if tree_sha and r.get("tree") == tree_sha:
             latest_tree_qa[r.get("name", "?")] = r
-            if r.get("status") == "NOT_VERIFIED" and id(r) not in bad_ids:
-                bad.append(r)
-                bad_ids.add(id(r))
+            if r.get("status") == "NOT_VERIFIED":
+                _add_bad(r)
     he = evaluate_human_e2e(all_items, tree_sha, ro_fp=ro_fp, human_e2e_required=human_e2e_required)
+    for r in he["tainted"]:
+        _add_bad(r)
     if stage == "final":
         for r in latest_tree_qa.values():
-            if r.get("status") != "VERIFIED" and id(r) not in bad_ids:
-                bad.append(r)
-                bad_ids.add(id(r))
-        for r in he["tainted"]:
-            if id(r) not in bad_ids:
-                bad.append(r)
-                bad_ids.add(id(r))
-        if he["unresolved_inconclusive"] is not None and id(he["unresolved_inconclusive"]) not in bad_ids:
-            bad.append(he["unresolved_inconclusive"])
-            bad_ids.add(id(he["unresolved_inconclusive"]))
-    else:
-        for r in he["tainted"]:
-            if id(r) not in bad_ids:
-                bad.append(r)
-                bad_ids.add(id(r))
+            if r.get("status") != "VERIFIED":
+                _add_bad(r)
+        _add_bad(he["unresolved_inconclusive"])
     has_e2e = any(receipt_kind(r) == "e2e" for r in cur)
     has_qa = any(receipt_kind(r) == "qa" and r.get("status") == "VERIFIED" for r in cur)
     has_human = bool(he["verified"])
@@ -281,18 +299,6 @@ def classify_receipts_detail(
     if e2e_policy in ("waived", "deferred_qa") or has_e2e or (stage == "final" and (has_qa or has_human)):
         return cur, bad, "VERIFIED", "", he
     return cur, bad, "PENDING", "e2e", he
-
-
-def classify_receipts(
-    ledger_dir, tree_sha, e2e_policy="local_e2e", stage="final", pre_build_gen=None,
-    qa_required=False, ro_fp="", human_e2e_waived=False, human_e2e_required=False,
-):
-    cur, bad, status, _, _ = classify_receipts_detail(
-        ledger_dir, tree_sha, e2e_policy=e2e_policy, stage=stage, pre_build_gen=pre_build_gen,
-        qa_required=qa_required, ro_fp=ro_fp, human_e2e_waived=human_e2e_waived,
-        human_e2e_required=human_e2e_required,
-    )
-    return cur, bad, status
 
 
 def derive_verify_status(
@@ -352,10 +358,11 @@ def evaluate_final_commit_gate(
         return _blk("blocking_receipt", f"blocking verification receipt(s) not VERIFIED for current tree: {desc}. Fix and re-verify, or pause as Pending Verification.")
     if he["tainted"]:
         ids = ", ".join(r.get("journey_id") or r.get("name", "?") for r in he["tainted"])
-        return _blk("human_e2e_tainted", f"Human-E2E NOT_VERIFIED ({ids}) permanently taints REVIEWED_TREE ({short}); fix the broken chain (producing a new tree) -> Step 2+3 -> fresh 'prepare-human-e2e' + 'record-human-e2e' before committing.")
+        fid = he["tainted"][0].get("journey_id") or "<JOURNEY_ID>"
+        return _blk("human_e2e_tainted", f"Human-E2E NOT_VERIFIED/unclosed dispatch ({ids}) permanently taints REVIEWED_TREE ({short}); fix the broken chain (producing a new tree) -> Step 2+3 -> 'prepare-human-e2e --retest {fid}' + 'record-human-e2e' before committing.")
     if he["unresolved_inconclusive"] is not None:
-        inc_id = he["unresolved_inconclusive"].get("journey_id", "?")
-        return _blk("human_e2e_inconclusive", f"latest Human-E2E journey ({inc_id}) is INCONCLUSIVE on REVIEWED_TREE ({short}); run a fresh 'prepare-human-e2e' + blank-context subagent + 'record-human-e2e' before committing.")
+        inc_id = he["unresolved_inconclusive"].get("journey_id") or "<JOURNEY_ID>"
+        return _blk("human_e2e_inconclusive", f"latest Human-E2E journey ({inc_id}) is INCONCLUSIVE on REVIEWED_TREE ({short}); run 'prepare-human-e2e --retest {inc_id}' + blank-context subagent + 'record-human-e2e' before committing.")
     if gap == "qa":
         if not cur and not allow_no_verify and e2e_policy != "deferred_qa":
             return _blk("no_receipt", f"no VERIFIED receipt recorded for TREE_PRE_BUILD ({short}); run 'scripts/triad verify --e2e --ledger <LEDGER_DIR> --name <label> -- <cmd>' first (or pass --allow-no-verify only for justified exceptions).")
@@ -366,12 +373,17 @@ def evaluate_final_commit_gate(
         return _blk("human_e2e_open", f"active Human-E2E dispatch ({ids}) is still open on REVIEWED_TREE ({short}); record its result with 'scripts/triad record-human-e2e' (waiving an in-flight dispatch via --skip-human-e2e is forbidden).")
     if he["unmet_obligations"]:
         desc = _fmt_obligations(he["unmet_obligations"])
-        return _blk("human_e2e_retest_required", f"unmet Human-E2E surface obligation(s) ({desc}) forbids --skip-human-e2e (--skip-human-e2e is forbidden); run fresh matching-surface 'prepare-human-e2e' + 'record-human-e2e' VERIFIED on REVIEWED_TREE ({short}).")
+        first_id = he["unmet_obligations"][0].get("journey_id") or "<JOURNEY_ID>"
+        return _blk(
+            "human_e2e_retest_required",
+            f"unmet Human-E2E obligation(s) ({desc}): --skip-human-e2e is forbidden; run 'scripts/triad prepare-human-e2e --ledger <LEDGER_DIR> --retest {first_id}' -> blank-context subagent -> 'record-human-e2e' VERIFIED on REVIEWED_TREE ({short}).",
+        )
     if he["verified"]:
         he2e_info = {"cleared": [r.get("journey_id") or r.get("name", "human-e2e") for r in he["verified"]], "skipped": False, "skip_reason": "", "retest_required": he["has_prior_fail"]}
     elif skip_req:
         if he["has_prior_fail"]:
-            return _blk("human_e2e_skip_forbidden", "prior NOT_VERIFIED Human-E2E locked task-level retest obligation; --skip-human-e2e is forbidden. Run fresh 'prepare-human-e2e' + blank-context subagent + 'record-human-e2e' on the fixed REVIEWED_TREE.")
+            fid = next((r.get("journey_id") for r in he["outcomes"] if r.get("status") == "NOT_VERIFIED" and r.get("journey_id")), "<JOURNEY_ID>")
+            return _blk("human_e2e_skip_forbidden", f"prior NOT_VERIFIED Human-E2E locked task-level retest obligation; --skip-human-e2e is forbidden. Run 'prepare-human-e2e --retest {fid}' + blank-context subagent + 'record-human-e2e' on the fixed REVIEWED_TREE.")
         reason = skip_human_e2e.strip()
         if not reason or any(ch in reason for ch in ("\r", "\n")):
             return _blk("human_e2e_skip_invalid", "--skip-human-e2e requires a non-empty single-line reason (no CR/LF) explaining why no interactive human journey applies")

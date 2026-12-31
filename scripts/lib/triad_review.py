@@ -5,15 +5,16 @@ import shutil
 import sys
 
 from . import anti_anchor, handoffs
-from .human_e2e_contract import verify_open_human_e2e_handoffs
+from .human_e2e_contract import check_no_open_human_e2e_dispatches, verify_open_human_e2e_handoffs
+from .triad_evidence import extract_neutral_e2e_commands
 from .triad_compat import is_link_or_reparse, strip_trailing_sep
-from .triad_receipts import check_blocking_receipts, receipt_kind, repro_receipts, write_sanitized_evidence
+from .triad_receipts import check_blocking_receipts, load_receipts, receipt_kind, repro_receipts, write_sanitized_evidence
 from .triad_state import (
     BUILD_AND_REVIEW_EPHEMERAL_KEYS, LIFECYCLE_SH, MAX_AUTO_ROUNDS, MAX_LOCAL_AUTO_ROUNDS, active_adopted_ext_reviewers,
     active_e2e_policy, append_unique, check_frozen_ro_live, clean_git_env, cycle_prefix, cycle_tag,
     emit_kv_or_json, enforce_frozen_ro, fail, ledger_lock, load_state, make_isolated_temp_dir, make_round_key,
     norm_rc, parse_kv_lines, paths_overlap, read_state_unlocked, require_bash, require_no_active_adopted_ext,
-    reserve_fresh_path, resolve_e2e_policy, resolve_ledger, run_capture, run_git, write_state_unlocked,
+    require_uncommitted, reserve_fresh_path, resolve_e2e_policy, resolve_ledger, run_capture, run_git, write_state_unlocked,
 )
 from .triad_verify import execute_post_build, run_hygiene_gate
 
@@ -81,6 +82,7 @@ def _review_mode(scope):
 def cmd_prepare_cr(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
+    require_uncommitted(st, "prepare-cr")
     require_no_active_adopted_ext(st, "prepare-cr")
     tree_pre = st.get("tree_pre_build", "")
     if not tree_pre:
@@ -118,6 +120,7 @@ def cmd_prepare_cr(args):
 
     cur_pol = active_e2e_policy(st, tree_pre)
     req_pol = resolve_e2e_policy(args, default=cur_pol)
+    check_no_open_human_e2e_dispatches(ledger_dir, st, "prepare-cr")
 
     vfp = st.get("verified_fp_file", "")
     need_post_build = (
@@ -199,11 +202,12 @@ def cmd_prepare_cr(args):
             sys.stderr.write("WARN: --goal is empty and no non-empty neutral goal truth doc (TARGET.md/GOAL.md) found; pass --goal or add a neutral TARGET.md/GOAL.md.\n")
 
         cur_dirs = [p for p in (in_full, in_foc, in_onto, in_ext) if p]
+        e2e_cmds = extract_neutral_e2e_commands(cur_receipts, worktree_dir=st["worktree_dir"], ledger_dir=ledger_dir)
         if in_full:
             full_stage = "INITIAL_FULL" if scope == "full" else "STAGE_2_FULL"
             full_hf = os.path.join(in_full, "handoff.md")
             with open(full_hf, "w", encoding="utf-8") as fh:
-                fh.write(handoffs.render_full_handoff(full_stage, st["worktree_dir"], goal_ref=goal_ref, repo_mode=repo_mode))
+                fh.write(handoffs.render_full_handoff(full_stage, st["worktree_dir"], goal_ref=goal_ref, repo_mode=repo_mode, e2e_commands=e2e_cmds))
             enforce_handoff_clean(full_hf, "full", ledger_dir, st["worktree_dir"], forbidden_paths=_other_review_dirs(st, cur_dirs, in_full))
         ext_goal_hf = os.path.join(in_ext, "external-goal.md")
         with open(ext_goal_hf, "w", encoding="utf-8") as fh:
@@ -228,7 +232,9 @@ def cmd_prepare_cr(args):
 
         with ledger_lock(ledger_dir):
             cur_st = read_state_unlocked(ledger_dir)
+            require_uncommitted(cur_st, "prepare-cr")
             require_no_active_adopted_ext(cur_st, "prepare-cr")
+            check_no_open_human_e2e_dispatches(ledger_dir, cur_st, "prepare-cr")
             if (
                 cur_st.get("pre_build_gen", 0) != gen_before
                 or cur_st.get("tree_pre_build") != tree_pre
@@ -325,8 +331,15 @@ def verify_unanchored_handoffs(ledger_dir, st):
     full_hf = os.path.join(full_real, "handoff.md")
     enforce_handoff_clean(full_hf, "full", ledger_dir, wt, forbidden_paths=_other_review_dirs(st, cur_dirs, full_real))
     exp_stage = "STAGE_2_FULL" if in_foc else "INITIAL_FULL"
-    if _read_text_safe(full_hf) != handoffs.render_full_handoff(exp_stage, wt, goal_ref=g_ref, repo_mode=r_mode):
-        fail(f"full handoff differs from canonical rendering (do not hand-edit unanchored handoff): {full_hf}")
+    cur_tree, cur_gen = st.get("reviewed_tree") or st.get("tree_pre_build", ""), st.get("pre_build_gen", 0)
+    cur_e2e = [
+        r for r in load_receipts(ledger_dir)
+        if cur_tree and isinstance(r, dict) and r.get("tree") == cur_tree
+        and r.get("pre_build_gen", 0) == cur_gen and receipt_kind(r) == "e2e"
+    ]
+    e2e_cmds = extract_neutral_e2e_commands(cur_e2e, worktree_dir=wt, ledger_dir=ledger_dir)
+    if _read_text_safe(full_hf) != handoffs.render_full_handoff(exp_stage, wt, goal_ref=g_ref, repo_mode=r_mode, e2e_commands=e2e_cmds):
+        fail(f"full handoff differs from canonical rendering (do not hand-edit unanchored handoff; if E2E receipts changed after prepare-cr, re-run 'prepare-cr' -> blind CR -> 'verify-ro'): {full_hf}")
     ext_goal_hf = os.path.join(ext_real, "external-goal.md")
     enforce_handoff_clean(ext_goal_hf, "external_goal", ledger_dir, wt, forbidden_paths=_other_review_dirs(st, cur_dirs, ext_real))
     if _read_text_safe(ext_goal_hf) != handoffs.render_external_goal_handoff(wt, goal_ref=g_ref, repo_mode=r_mode):
@@ -400,6 +413,7 @@ def cmd_verify_ro(args):
 def cmd_next_gpt_cycle(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
+    require_uncommitted(st, "next-gpt-cycle")
     cur_ext = st.get("ext_round", 1)
     next_ext = cur_ext + 1
     if next_ext > MAX_AUTO_ROUNDS and not args.allow_after_breaker:
@@ -446,6 +460,7 @@ def cmd_next_gpt_cycle(args):
 
     with ledger_lock(ledger_dir):
         cur_st = read_state_unlocked(ledger_dir)
+        require_uncommitted(cur_st, "next-gpt-cycle")
         if (
             cur_st.get("ext_round", 1) != cur_ext
             or cur_st.get("reviewed_tree") != reviewed_tree

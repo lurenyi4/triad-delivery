@@ -64,6 +64,11 @@ def fail(msg, code=2):
     sys.exit(code)
 
 
+def require_uncommitted(st, action):
+    if st.get("commit_sha"):
+        fail(f"REVIEWED_TREE was already committed; refusing {action} on a committed ledger.")
+
+
 def adopted_ext_reviewers(st, tree):
     """Return sorted reviewers who ever recorded ADOPTED for the exact given tree."""
     if not tree:

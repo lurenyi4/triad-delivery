@@ -10,6 +10,7 @@ import stat
 import statistics
 
 from .triad_compat import expand_user_path, file_lock, is_link_or_reparse, strip_trailing_sep
+from .triad_evidence import resolve_ledger_artifact_and_notes
 from .triad_receipts import derive_verify_status
 from .triad_state import (
     LEDGER_HEADER, SKILL_DIR,
@@ -158,12 +159,12 @@ def _derive_ledger_verify_status(ledger_dir, st, tree_pre, e2e_policy, gen_befor
         human_e2e_waived=_human_e2e_waived(st, tree_pre, ro_fp),
         human_e2e_required=bool(st.get("human_e2e_required", False)),
     )
-    if derived in ("VERIFIED", "PENDING") and not has_commit_sha and tree_pre:
+    if not has_commit_sha and tree_pre:
         if st.get("reviewed_tree") == tree_pre and st.get("ro_verified_tree") != tree_pre:
-            return "INCONCLUSIVE", False
+            return "INCONCLUSIVE", False, True
         if not check_candidate_live_consistent(st, tree_pre):
-            return "INCONCLUSIVE", bool(st.get("ro_verified_tree"))
-    return derived, False
+            return "INCONCLUSIVE", bool(st.get("ro_verified_tree")), True
+    return derived, False, False
 
 
 def cmd_record_ledger(args):
@@ -197,6 +198,7 @@ def cmd_record_ledger(args):
 
     ledger_dir, gen_before, tree_pre_before, e2e_policy_before, rec_sha_before, derived_verify = "", 0, "", "local_e2e", "", ""
     qa_req_before, he2e_req_before, ro_ver_before, ro_fp_before, vfp_before, rev_tree_before, has_commit_sha = False, False, "", "", "", "", False
+    verify_artifact, notes_val, artifact_sig_before = (args.verify_artifact or "").strip() or "unit+e2e", args.notes or "", None
     ledger_ref = args.ledger or ("" if (task and repo) else os.environ.get("TRIAD_LEDGER", ""))
     if ledger_ref:
         ledger_dir = resolve_ledger(ledger_ref)
@@ -209,7 +211,7 @@ def cmd_record_ledger(args):
         if recorded_sha and commit_sha.lower() in ("none", "unknown"):
             fail(f"cannot override recorded commit_sha ({recorded_sha[:10]}) with placeholder '{commit_sha}'")
         commit_sha = commit_sha or recorded_sha or "none"
-        has_commit_sha = commit_sha not in ("", "none", "unknown")
+        has_commit_sha = bool(recorded_sha)
         tree_pre, gen_before = st.get("tree_pre_build", ""), st.get("pre_build_gen", 0)
         tree_pre_before = tree_pre
         e2e_policy_before = active_e2e_policy(st, tree_pre)
@@ -220,19 +222,21 @@ def cmd_record_ledger(args):
         vfp_before = st.get("verified_fp_file", "")
         rev_tree_before = st.get("reviewed_tree", "")
 
-        derived_verify, ro_drifted = _derive_ledger_verify_status(
+        derived_verify, ro_drifted, live_inconsistent = _derive_ledger_verify_status(
             ledger_dir, st, tree_pre, e2e_policy_before, gen_before, has_commit_sha,
         )
+        if ro_drifted:
+            mutate_state(ledger_dir, lambda s: s.update({"ro_verified_tree": ""}) if s.get("pre_build_gen", 0) == gen_before and (not ro_fp_before or s.get("ro_fp_before_file") == ro_fp_before) else None)
+            ro_ver_before = ""
         if not verify_status:
             verify_status = derived_verify
         elif verify_status == "VERIFIED" and derived_verify != "VERIFIED":
-            if ro_drifted:
-                ro_fp_seen = st.get("ro_fp_before_file", "")
-                def _revoke_ro(s):
-                    if s.get("pre_build_gen", 0) == gen_before and (not ro_fp_seen or s.get("ro_fp_before_file") == ro_fp_seen):
-                        s["ro_verified_tree"] = ""
-                mutate_state(ledger_dir, _revoke_ro)
             fail(f"cannot record --verify-status VERIFIED: current TREE_PRE_BUILD derives {derived_verify} from verify-receipts.json (run 'scripts/triad verify' first or pass --verify-status {derived_verify}).")
+        verify_artifact, notes_val, artifact_sig_before = resolve_ledger_artifact_and_notes(
+            ledger_dir, st, tree_pre, e2e_policy_before, gen_before, ro_fp_before,
+            _human_e2e_waived(st, tree_pre, ro_fp_before), args.verify_artifact or "", args.notes or "",
+            live_inconsistent=live_inconsistent,
+        )
 
         if commit_sha not in ("", "none", "unknown"):
             git_target = st["worktree_dir"] if os.path.isdir(st.get("worktree_dir", "")) else st.get("repo_dir", "")
@@ -275,9 +279,9 @@ def cmd_record_ledger(args):
     lock_file = os.path.join(os.path.dirname(ledger_file), ".delivery-ledger.lock")
     row_fields = [
         datetime.date.today().isoformat(), task, repo, tier, str(cr_rounds), cr_seats_val,
-        args.breaker, args.caught or "none", rejected_val, verify_status, args.verify_artifact,
+        args.breaker, args.caught or "none", rejected_val, verify_status, verify_artifact,
         args.defects or "none", args.refs_opened or "none", str(args.weeds_encoded),
-        args.escaped, commit_sha, args.notes or "",
+        args.escaped, commit_sha, notes_val,
     ]
     line = "\t".join(sanitize_tsv(f) for f in row_fields) + "\n"
 
@@ -308,14 +312,20 @@ def cmd_record_ledger(args):
                     or (cur_st.get("commit_sha") or "").strip() != rec_sha_before
                 ):
                     fail("task verification/commit state changed while waiting to record ledger; retry record-ledger.")
-                cur_derived, cur_ro_drifted = _derive_ledger_verify_status(
+                cur_derived, cur_ro_drifted, cur_live_inc = _derive_ledger_verify_status(
                     ledger_dir, cur_st, tree_pre_before, cur_e2e_policy, gen_before, has_commit_sha,
                 )
                 if cur_ro_drifted and cur_st.get("ro_verified_tree"):
                     cur_st["ro_verified_tree"] = ""
+                    write_state_unlocked(ledger_dir, cur_st)
                 if cur_derived != derived_verify:
-                    if cur_ro_drifted:
-                        write_state_unlocked(ledger_dir, cur_st)
+                    fail("task verification/commit state changed while waiting to record ledger; retry record-ledger.")
+                _, _, cur_art_sig = resolve_ledger_artifact_and_notes(
+                    ledger_dir, cur_st, tree_pre_before, cur_e2e_policy, gen_before, ro_fp_before,
+                    _human_e2e_waived(cur_st, tree_pre_before, ro_fp_before), args.verify_artifact or "", args.notes or "",
+                    live_inconsistent=cur_live_inc,
+                )
+                if cur_art_sig != artifact_sig_before:
                     fail("task verification/commit state changed while waiting to record ledger; retry record-ledger.")
                 _append_tsv()
                 cur_st["ledger_recorded"] = True
@@ -325,7 +335,7 @@ def cmd_record_ledger(args):
             _append_tsv()
 
     emit_kv_or_json(
-        {"LEDGER_FILE": ledger_file, "COMMIT_SHA": commit_sha, "VERIFY_STATUS": verify_status, "CR_ROUNDS": cr_rounds, "CR_SEATS": cr_seats_val, "RECORDED": True},
+        {"LEDGER_FILE": ledger_file, "COMMIT_SHA": commit_sha, "VERIFY_STATUS": verify_status, "VERIFY_ARTIFACT": verify_artifact, "CR_ROUNDS": cr_rounds, "CR_SEATS": cr_seats_val, "RECORDED": True},
         args.json,
     )
 

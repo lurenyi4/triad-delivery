@@ -1,6 +1,6 @@
 # triad-delivery
 
-Empirical multi-model delivery skill for outer Antigravity `Gemini 4 Neon` Main Controller sessions (direct coding + thin local cross-platform `scripts/triad` state CLI + empirical `verify` receipts + deterministic `diff-hygiene.py` + AI-Ready neutral workspace + `greenfield`/`brownfield` repo-mode Ontology & single-pass Opus `xhigh`/Codex direction brainstorm + mandatory Step 4 blank-context Human-E2E acceptance gate + zero-anchor external code review).
+Empirical multi-model delivery skill for outer Antigravity `Gemini 4 Neon` Main Controller sessions (direct coding + thin local cross-platform `scripts/triad` state CLI + empirical `verify` receipts + deterministic `diff-hygiene.py` + AI-Ready neutral workspace + `greenfield`/`brownfield` repo-mode Ontology & single-pass Opus `xhigh`/Codex-GPT `persistent` direction brainstorm + mandatory Step 4 blank-context Human-E2E acceptance gate + zero-anchor external code review).
 
 - **Runtime Prerequisite**: Requires Python 3.9+ and Bash (native `/bin/bash` on macOS/Linux, or Git for Windows `bash.exe` auto-discovered on Windows; override via `TRIAD_BASH`). Pure-Python modules (`scripts/lib/handoffs.py`, `scripts/diff-hygiene.py`, and `tests/test_v31_goal_first.py --unit-only`) also run without Bash.
 - **Core Workflow**: [SKILL.md](./SKILL.md)

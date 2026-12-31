@@ -46,7 +46,7 @@ Classify verified cross-round blockers in read-only mode:
 
 ### 4-Step Controlled Reset (Only After User Approves Option A)
 1. Record the retired route + evidence in `$LEDGER_DIR/plan/decision-history.md`; update `$LEDGER_DIR/plan/spec.md` in place if it exists.
-2. Revert only the discarded task patches after `WORKTREE_BASE_SHA` (preserve earlier branch commits). If one-way-door contracts changed, run a single-pass direction brainstorm via [architecture-plan.md](./architecture-plan.md) (`prepare-brainstorm` -> read-only Opus `xhigh`/Codex -> Neon synthesis) to re-lock direction once before coding.
+2. Revert only the discarded task patches after `WORKTREE_BASE_SHA` (preserve earlier branch commits). If one-way-door contracts changed, run a single-pass direction brainstorm via [architecture-plan.md](./architecture-plan.md) (`prepare-brainstorm` -> read-only Opus `xhigh`/Codex-GPT `persistent` -> Neon synthesis) to re-lock direction once before coding.
 3. Update `$ALLOWED_FILES_FILE`, implement fresh directly in main chat, and pass Step 2 (`python3 -B "$SKILL_DIR/scripts/triad" pre-build --ledger "$LEDGER_DIR" --round 1 --batch p1`, then `verify`, `hygiene` and `post-build`).
 4. Run `python3 -B "$SKILL_DIR/scripts/triad" prepare-cr --ledger "$LEDGER_DIR" --scope full` and restart the native Neon subagent loop from R1 (capped at 3 internal rounds for global/architectural blockers, or 5-round checkpoints R5/R10/... when local-closing applies).
 

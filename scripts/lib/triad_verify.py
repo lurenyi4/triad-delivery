@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 
+from .human_e2e_contract import check_no_open_human_e2e_dispatches
 from .triad_receipts import (
     check_blocking_receipts, invalidate_receipts_for_tree, load_receipts, make_receipt, receipt_kind,
     repro_blocked, save_receipts, validate_persistent_artifact, validate_verify_args,
@@ -18,7 +19,7 @@ from .triad_state import (
     allocate_post_build_paths, check_frozen_ro_live, check_pre_freeze_tree_drift, check_round_breaker,
     clean_git_env, cycle_prefix, emit_kv_or_json, enforce_frozen_ro, fail, is_link_or_reparse,
     kill_process_group_or_proc, ledger_lock, load_state, mutate_state, next_fresh_path, norm_rc, parse_kv_lines,
-    prepare_verify_cmd, read_state_unlocked, require_bash, require_no_active_adopted_ext, resolve_e2e_policy,
+    prepare_verify_cmd, read_state_unlocked, require_bash, require_no_active_adopted_ext, require_uncommitted, resolve_e2e_policy,
     resolve_ledger, revoke_ro_if_drifted_unlocked, run_capture, run_git, same_regular_files, validate_batch,
     verify_pre_freeze_tree, write_state_unlocked,
 )
@@ -27,7 +28,9 @@ from .triad_state import (
 def cmd_pre_build(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
+    require_uncommitted(st, "pre-build")
     require_no_active_adopted_ext(st, "pre-build")
+    check_no_open_human_e2e_dispatches(ledger_dir, st, "pre-build")
     rnd = args.round if args.round is not None else st["round"]
     if rnd < 1:
         fail("--round must be >= 1")
@@ -63,7 +66,9 @@ def cmd_pre_build(args):
         fail("stale PRE_FIX_TREE was already consumed in a prior round, and worktree changed. Run 'scripts/triad snapshot-pre-fix --ledger <LEDGER_DIR> --from-reviewed' to anchor fix-delta to the prior reviewed tree (or reset via 'pre-build --round 1 --batch <tag>').")
 
     def _upd(s):
+        require_uncommitted(s, "pre-build")
         require_no_active_adopted_ext(s, "pre-build")
+        check_no_open_human_e2e_dispatches(ledger_dir, s, "pre-build")
         s["round"], s["batch"] = rnd, batch
         advance_local_closing(s, rnd, args.local_closing, args.allow_after_breaker)
         s["pre_build_gen"], s["tree_pre_build"], s["verify_attempts"] = s.get("pre_build_gen", 0) + 1, tree_pre, {}
@@ -172,6 +177,7 @@ def _mark_verify_started(ledger_dir, tree_pre, gen_before, kind="", name=""):
 def _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, receipt, expected_ro_fp="", expected_ro_verified=None, attempt_id=None):
     with ledger_lock(ledger_dir):
         cur_st = read_state_unlocked(ledger_dir)
+        require_uncommitted(cur_st, "verify")
         kind = receipt_kind(receipt)
         if kind != "qa":
             require_no_active_adopted_ext(cur_st, "verify")
@@ -205,6 +211,11 @@ def _save_verified_receipt_checked(ledger_dir, tree_pre, gen_before, name, recei
             cur_st["verify_started"] = dirty = True
         if kind == "qa" and not cur_st.get("qa_required"):
             cur_st["qa_required"] = dirty = True
+        if kind == "e2e" and expected_ro_fp:
+            check_no_open_human_e2e_dispatches(ledger_dir, cur_st, "verify --e2e")
+            if cur_st.get("ro_verified_tree"):
+                cur_st["ro_verified_tree"] = ""
+                dirty = True
         if dirty:
             write_state_unlocked(ledger_dir, cur_st)
         save_receipts(ledger_dir, items)
@@ -248,6 +259,7 @@ def cmd_verify(args):
         return
 
     tree_pre, gen_before = st.get("tree_pre_build", ""), st.get("pre_build_gen", 0)
+    require_uncommitted(st, "verify")
     if not is_qa:
         require_no_active_adopted_ext(st, "verify")
     if not tree_pre:
@@ -267,6 +279,8 @@ def cmd_verify(args):
         verify_pre_freeze_tree(st["worktree_dir"], tree_pre)
 
     kind = "qa" if is_qa else ("e2e" if getattr(args, "e2e", False) else "check")
+    if kind == "e2e" and ro_fp:
+        check_no_open_human_e2e_dispatches(ledger_dir, st, "verify --e2e")
     if args.record_only:
         receipt = make_receipt(
             name, "record-only", tree_pre, st["round"], args.status,
@@ -367,8 +381,7 @@ def run_hygiene_gate(wt, base_sha, ledger_dir, max_lines=500, allow_hygiene_warn
 
 
 def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, allow_no_verify=False, e2e_policy="local_e2e", scan_workspace_nav=False, allow_nav_warn=False):
-    if st.get("commit_sha"):
-        fail("REVIEWED_TREE was already committed; refusing post-build on a committed ledger.")
+    require_uncommitted(st, "post-build")
     require_no_active_adopted_ext(st, "post-build")
     if e2e_policy not in ("local_e2e", "deferred_qa", "waived"):
         fail(f"invalid e2e_policy: {e2e_policy}")
@@ -377,6 +390,7 @@ def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, 
     base_fp = ro_fp_before or vfp_before
     if not tree_pre:
         fail("TREE_PRE_BUILD is unset. Run 'scripts/triad pre-build --ledger <LEDGER_DIR>' first.")
+    check_no_open_human_e2e_dispatches(ledger_dir, st, "post-build")
 
     cur_receipts = check_blocking_receipts(ledger_dir, tree_pre, allow_no_verify=allow_no_verify, e2e_policy=e2e_policy, stage="pre_cr", pre_build_gen=gen_before)
     if base_fp and check_frozen_ro_live(st["worktree_dir"], base_fp) != 0:
@@ -399,9 +413,9 @@ def execute_post_build(ledger_dir, st, max_lines=500, allow_hygiene_warn=False, 
 
         with ledger_lock(ledger_dir):
             cur_st = read_state_unlocked(ledger_dir)
-            if cur_st.get("commit_sha"):
-                fail("REVIEWED_TREE was already committed; refusing post-build on a committed ledger.")
+            require_uncommitted(cur_st, "post-build")
             require_no_active_adopted_ext(cur_st, "post-build")
+            check_no_open_human_e2e_dispatches(ledger_dir, cur_st, "post-build")
             if cur_st.get("pre_build_gen", 0) != gen_before or cur_st.get("tree_pre_build") != tree_pre or cur_st.get("ro_fp_before_file", "") != ro_fp_before or cur_st.get("verified_fp_file", "") != vfp_before:
                 fail(f"pre-build or RO state changed during post-build (gen {gen_before}->{cur_st.get('pre_build_gen', 0)}); stale fingerprint discarded. Re-run post-build.")
             cur_receipts = check_blocking_receipts(ledger_dir, tree_pre, allow_no_verify=allow_no_verify, e2e_policy=e2e_policy, stage="pre_cr", pre_build_gen=gen_before)
@@ -438,8 +452,7 @@ def cmd_post_build(args):
 def cmd_snapshot_pre_fix(args):
     ledger_dir = resolve_ledger(args.ledger)
     st = load_state(ledger_dir)
-    if st.get("commit_sha"):
-        fail("REVIEWED_TREE was already committed; refusing snapshot-pre-fix on a committed ledger.")
+    require_uncommitted(st, "snapshot-pre-fix")
     require_no_active_adopted_ext(st, "snapshot-pre-fix")
     last_prep = st.get("last_prepared_round", 0)
     next_rnd = args.round if args.round is not None else (max(st["round"], last_prep) + 1 if st["round"] <= last_prep else st["round"])
@@ -467,8 +480,7 @@ def cmd_snapshot_pre_fix(args):
             fail(f"worktree already mutated after prior prepare-cr ({pre_fix[:12]} != REVIEWED_TREE {reviewed_tree[:12]}); snapshotting live tree would hide your repair edits from fix-delta.patch. Pass --from-reviewed to anchor PRE_FIX_TREE to the prior REVIEWED_TREE.")
 
     def _upd(s):
-        if s.get("commit_sha"):
-            fail("REVIEWED_TREE was already committed; refusing snapshot-pre-fix on a committed ledger.")
+        require_uncommitted(s, "snapshot-pre-fix")
         require_no_active_adopted_ext(s, "snapshot-pre-fix")
         advancing = next_rnd > s["round"]
         s.update({"pre_fix_tree": pre_fix, "pre_fix_consumed_tree": "", "round": next_rnd})

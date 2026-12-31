@@ -126,11 +126,11 @@ PASS_COUNT_ANCHOR_RE = re.compile(
     re.I,
 )
 VERDICT_BANNER_RE = re.compile(
-    rf"(?:{_AL}VERDICT[ \t]*[:：][ \t]*{_DECO}(?:APPROVED|VERIFIED|PASSED|PASS|LGTM|CHANGES_REQUIRED|CHANGES_REQUESTED){_MR}"
+    rf"(?:{_AL}VERDICT[ \t]*[:：][ \t]*{_DECO}(?:APPROVED|VERIFIED|NOT[_ ]VERIFIED|INCONCLUSIVE|PASSED|PASS|LGTM|CHANGES_REQUIRED|CHANGES_REQUESTED){_MR}"
     rf"|{_AL}Prior[ \t]+(?:Review|CR|Audit)[ \t]*[:：][ \t]*{_DECO}(?:approved|verified|passed|pass|lgtm|no[ \t]+issues[ \t]+found){_MR}"
     rf"|{_AL}(?:Review|CR|Audit)[ \t]*[:：][ \t]*(?:{_DECO}(?-i:APPROVED|VERIFIED|PASSED|PASS|LGTM){_MR}|{_DECO}No[ \t]+issues[ \t]+found(?![A-Za-z0-9_]))"
-    rf"|(?:审查|审核|评审|盲审|复核)?结论[ \t]*[:：][ \t]*{_DECO}(?:已通过|通过验收|通过(?=[ \t]*(?:{_EM}|$|[\]\)】\|,，.。;；!！]))|(?:APPROVED|VERIFIED|PASSED|PASS){_MR}))",
-    re.I,
+    rf"|(?:(?:审查|审核|评审|盲审|自审|复审|终审|复核|测试|盲测|复测|验收)(?:结论|结果)|(?<![\u4e00-\u9fff])(?:结论|结果))[ \t]*[:：][ \t]*{_DECO}(?:已通过|通过验收|(?:通过|未通过|不通过|未验证|失败|不确定|待验证)(?=[ \t]*(?:{_EM}|$|[\]\)】）\|,，.。;；!！—–(（]|--(?![A-Za-z0-9])))|(?:APPROVED|VERIFIED|NOT[_ ]VERIFIED|INCONCLUSIVE|FAILED|FAIL|UNCONFIRMED|PASSED|PASS){_MR}))",
+    re.I | re.M,
 )
 GOAL_PROTOCOL_RE = re.compile(
     rf"{_VL}(?:(?-i:CHANGES_REQUIRED|CHANGES_REQUESTED|VERIFIED_FIXED|STILL_PRESENT)|LGTM){_AR}",

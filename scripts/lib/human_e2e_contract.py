@@ -22,9 +22,11 @@ _FIELD_RE = re.compile(
     r"\s*:\s*(.*)$"
 )
 _CHAIN_STEP_RE = re.compile(r"^(?:[-*]\s+)?(\d+)[.)]\s+(.+)$")
-_CHAIN_TAG_RE = re.compile(r"^\[(?:Action|Observed)\]\s*", re.I)
+_CHAIN_TAG_RE = re.compile(r"^(?:[*_`]+)?\[[ \t*_`]*(?:Action|Observed)[ \t*_`]*\](?:[*_`]+)?\s*", re.I)
 _PLACEHOLDER_RE = re.compile(r"^(?:TODO|TBD|PENDING|PLACEHOLDER|NONE|\.{3,}|<[^>]+>)$", re.I)
 _STRICT_EMPTY_NA_RE = re.compile(r"^(?:N/?A|NONE|TODO|TBD|PENDING|PLACEHOLDER|\.{3,}|<[^>]+>)$", re.I)
+_OBS_ARROW_RE = re.compile(r"(?:->|→)[ \t*_`]*(?=\[[ \t*_`]*Observed[ \t*_`]*\])", re.I)
+_ANY_ARROW_RE = re.compile(r"->|→")
 _MULTILINE_FIELDS = frozenset({"ENTRYPOINT", "BUILD_OR_ENV", "READBACK", "EVIDENCE", "NOT_CHECKED"})
 _SCALAR_SINGLE_FIELDS = frozenset({"REPORT_SCHEMA", "JOURNEY_ID", "SURFACE"})
 _REQUIRED_HANDOFF_TOKENS = (
@@ -39,6 +41,17 @@ _INTERNAL_LEAK_RES = (
     handoffs.VERIFY_SUMMARY_RE, handoffs.VERIFY_RECEIPTS_RE, handoffs.STATUS_ANCHOR_RE,
     handoffs.INTERNAL_STATE_TOK_RE, handoffs.PATCH_FIELD_RE, handoffs.CR_STAGE_TOK_RE,
 )
+
+
+_CONTROLLER_STATUS_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:HUMAN_E2E_STATUS|VERIFY_STATUS|controller[ \t]+status)[ \t]*[:：=][ \t]*(?:VERIFIED|NOT[_ ]VERIFIED|INCONCLUSIVE|FAILED|FAIL|RETEST_REQUIRED|DISPATCHED|WAIVED|PENDING)(?![A-Za-z0-9_])",
+    re.I,
+)
+_RUN_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:human[-_ ]?e2e|he2e-[0-9a-f]{12}|(?:prior|previous|last|earlier)[ \t]+(?:(?:human[-_ ]?e2e|browser|cli|gui)[ \t]+)?(?:run|attempt|journey|test|check|dispatch))(?![A-Za-z0-9_])|(?:上次|上轮|前序|之前)(?:测试|验收|盲测|运行|旅程)",
+    re.I,
+)
+_NEG_VERDICT_TOK_RE = re.compile(r"(?<![A-Za-z0-9_])(?:NOT[_ ]VERIFIED|INCONCLUSIVE)(?![A-Za-z0-9_])|未通过|不通过|未验证", re.I)
 
 
 def sha256_bytes(data):
@@ -87,11 +100,13 @@ def sibling_review_dirs(st, exclude=""):
 
 
 def _has_blackbox_anchor_leak(norm_text):
-    return bool(
+    if (
         _aa.has_model_verdict(norm_text) or _aa.PASS_COUNT_ANCHOR_RE.search(norm_text)
         or _aa.VERDICT_BANNER_RE.search(norm_text) or _aa.GOAL_PROTOCOL_RE.search(norm_text)
-        or _aa.INLINE_STATUS_VERDICT_RE.search(norm_text)
-    )
+        or _CONTROLLER_STATUS_RE.search(norm_text)
+    ):
+        return True
+    return any(_RUN_REF_RE.search(ln) and _NEG_VERDICT_TOK_RE.search(ln) for ln in (norm_text or "").splitlines())
 
 
 def _scan_blackbox_text(raw_text, norm_text, label, ledger_dir, roots, anchor_norm=None, forbidden_paths=()):
@@ -139,7 +154,7 @@ def render_human_e2e_handoff(journey_id, outcome, entry, report_path, env_bounda
         raise ValueError(f"invalid surface: {surface}")
     env_line = f"- **Environment & Safety/Cleanup Boundary**: {env_boundary.strip()}\n" if (env_boundary or "").strip() else ""
     return f"""# Blind Blank-Context Human-E2E Acceptance (HUMAN_E2E)
-> **ROLE: BLIND_HUMAN_E2E_SUBAGENT (Non-Controller)**: Fresh blank-context real-human end-to-end tester (0 inherited conversation history, 0 subagents). Do NOT load delivery workflow skills or invoke `triad` CLI.
+> **ROLE: BLIND_HUMAN_E2E_SUBAGENT (Non-Controller)**: Fresh blank-context real-human end-to-end tester (0 inherited conversation history, 0 subagents). Do NOT load delivery workflow skills or run controller ledger commands against the delivery under test.
 
 - **JOURNEY_ID**: `{journey_id}`
 - **Target Surface**: `{surface}`
@@ -192,6 +207,15 @@ def scan_human_e2e_handoff(path, ledger_dir="", worktree_dir="", repo_dir="", ex
     body = _strip_md_fixed(text.replace("VERDICT: VERIFIED | NOT_VERIFIED | INCONCLUSIVE", "<HUMAN_VERDICT_SPEC>"))
     errors.extend(_scan_blackbox_text(text, _strip_md_fixed(text), "human-e2e handoff", ledger_dir, roots, anchor_norm=body, forbidden_paths=forbidden_paths))
     return errors
+
+
+def check_no_open_human_e2e_dispatches(ledger_dir, st, action):
+    rt, rfp = st.get("reviewed_tree", ""), st.get("ro_fp_before_file", "")
+    if rt and rfp and rt == st.get("tree_pre_build", ""):
+        od = evaluate_human_e2e(load_receipts(ledger_dir), rt, ro_fp=rfp)["open_dispatches"]
+        if od:
+            ids = ", ".join(d.get("journey_id", "?") for d in od)
+            fail(f"active Human-E2E dispatch ({ids}) is still open on current REVIEWED_TREE; close it with 'scripts/triad record-human-e2e' (or '--abandon --reason ...') before {action} on the same tree.")
 
 
 def verify_open_human_e2e_handoffs(ledger_dir, st, items=None):
@@ -250,27 +274,48 @@ def _read_report_bytes(raw_report, forbidden_roots):
     return rep, real_rep, raw_bytes
 
 
-def peek_report_journey_id(raw_report, forbidden_roots):
-    _, _, raw_bytes = _read_report_bytes(raw_report, forbidden_roots)
-    text = raw_bytes.decode("utf-8-sig", errors="replace")
-    fence_ch, fence_len = "", 0
+def _iter_nonfenced_fields(text, include_unclosed_tail=False):
+    fence_ch, fence_len, buf = "", 0, []
     for raw_ln in text.splitlines():
         fm = _FENCE_RE.match(raw_ln)
         if fm:
             tok = fm.group(1)
             if not fence_ch and (tok[0] == "~" or "`" not in raw_ln[fm.end():]):
-                fence_ch, fence_len = tok[0], len(tok)
+                fence_ch, fence_len, buf = tok[0], len(tok), []
                 continue
             if fence_ch and tok[0] == fence_ch and len(tok) >= fence_len and not raw_ln[fm.end():].strip():
-                fence_ch, fence_len = "", 0
+                fence_ch, fence_len, buf = "", 0, []
                 continue
         if fence_ch:
+            if include_unclosed_tail:
+                buf.append(raw_ln)
             continue
-        clean = _aa.strip_md_inline(raw_ln).strip()
-        m_fld = _FIELD_RE.match(clean)
-        if m_fld and m_fld.group(1) == "JOURNEY_ID":
-            return m_fld.group(2).strip()
+        m_fld = _FIELD_RE.match(_strip_md_fixed(raw_ln).strip())
+        if m_fld:
+            yield m_fld.group(1), m_fld.group(2).strip()
+    if fence_ch and include_unclosed_tail:
+        for raw_ln in buf:
+            m_fld = _FIELD_RE.match(_strip_md_fixed(raw_ln).strip())
+            if m_fld:
+                yield m_fld.group(1), m_fld.group(2).strip()
+
+
+def peek_report_journey_id(raw_report, forbidden_roots):
+    _, _, raw_bytes = _read_report_bytes(raw_report, forbidden_roots)
+    for k, v in _iter_nonfenced_fields(raw_bytes.decode("utf-8-sig", errors="replace")):
+        if k == "JOURNEY_ID":
+            return v
     return ""
+
+
+def report_has_nonfenced_not_verified(raw_bytes):
+    if not raw_bytes or b"\x00" in raw_bytes[:4096]:
+        return False
+    nv_re = re.compile(rf"^{_aa._DECO}NOT[_ ]VERIFIED(?![A-Za-z0-9_])", re.I)
+    return any(
+        k == "VERDICT" and nv_re.match(v)
+        for k, v in _iter_nonfenced_fields(raw_bytes.decode("utf-8-sig", errors="replace"), include_unclosed_tail=True)
+    )
 
 
 def validate_human_e2e_report(raw_report, forbidden_roots, expected_journey_id, expected_surface="", ledger_dir=""):
@@ -295,12 +340,18 @@ def validate_human_e2e_report(raw_report, forbidden_roots, expected_journey_id, 
                 fence_ch, fence_len, last_key = "", 0, "__BODY__"
                 continue
         if fence_ch:
-            if cur_field in _MULTILINE_FIELDS and raw_ln.strip():
+            if cur_field == "CHAIN":
+                if not chain_steps:
+                    fail(f"--report CHAIN does not allow fenced blocks before numbered steps: {rep}")
+                if raw_ln.strip():
+                    chain_steps[-1][1] = (chain_steps[-1][1] + " " + raw_ln.strip()).strip()
+                    chain_steps[-1][2] = (chain_steps[-1][2] + " " + raw_ln.strip()).strip()
+            elif cur_field in _MULTILINE_FIELDS and raw_ln.strip():
                 fields[cur_field] = (fields.get(cur_field, "") + " " + raw_ln.strip()).strip()
                 if cur_field == "ENTRYPOINT":
                     raw_entry_parts.append(raw_ln.strip())
             continue
-        clean = _aa.strip_md_inline(raw_ln).strip()
+        clean = _strip_md_fixed(raw_ln).strip()
         if not clean:
             continue
         m_fld = _FIELD_RE.match(clean)
@@ -322,15 +373,19 @@ def validate_human_e2e_report(raw_report, forbidden_roots, expected_journey_id, 
                     m_st = _CHAIN_STEP_RE.match(val)
                     if not m_st:
                         fail(f"--report CHAIN inline text must be a numbered step (e.g. '1. [Action] ... -> [Observed] ...'): {val!r}")
-                    chain_steps.append([int(m_st.group(1)), m_st.group(2).strip()])
+                    raw_tail = raw_ln.split(":", 1)[1].strip() if ":" in raw_ln else val
+                    raw_m = _CHAIN_STEP_RE.match(raw_tail)
+                    chain_steps.append([int(m_st.group(1)), m_st.group(2).strip(), raw_m.group(2).strip() if raw_m else raw_tail])
             continue
         last_key = "__BODY__"
         if cur_field == "CHAIN":
             m_st = _CHAIN_STEP_RE.match(clean)
             if m_st:
-                chain_steps.append([int(m_st.group(1)), m_st.group(2).strip()])
+                raw_body = re.sub(r"^\s*(?:[-*]\s+)?\d+[.)]\s+", "", raw_ln.strip())
+                chain_steps.append([int(m_st.group(1)), m_st.group(2).strip(), raw_body])
             elif chain_steps and (clean.startswith(("->", "→")) or raw_ln[:1].isspace()):
                 chain_steps[-1][1] = (chain_steps[-1][1] + " " + clean).strip()
+                chain_steps[-1][2] = (chain_steps[-1][2] + " " + raw_ln.strip()).strip()
             else:
                 fail(f"--report CHAIN contains unnumbered non-continuation line: {clean!r}")
         elif cur_field in _MULTILINE_FIELDS:
@@ -359,17 +414,9 @@ def validate_human_e2e_report(raw_report, forbidden_roots, expected_journey_id, 
     benv, rb, nc = fields.get("BUILD_OR_ENV", ""), fields.get("READBACK", ""), fields.get("NOT_CHECKED", "")
     if not entry_val or _STRICT_EMPTY_NA_RE.match(entry_val):
         fail(f"--report requires concrete non-empty ENTRYPOINT (got {entry_val!r}): {rep}")
-    entry_norm = _strip_md_fixed(entry_val)
-    entry_raw = " ".join(raw_entry_parts)
-    entry_raw_norm = _strip_md_fixed(entry_raw)
-    entry_views = (entry_val, entry_norm, entry_raw, entry_raw_norm)
-    for root in eff_roots:
-        if not root:
-            continue
-        r_aliases = _aa.path_aliases(root)
-        if any(contains_path_alias(v, r_aliases) for v in entry_views):
-            fail(f"--report ENTRYPOINT must be a public user surface, not a repository/worktree/ledger path: {entry_val!r}")
-    if any(_aa.LEDGER_DIR_TOKEN_RE.search(v) or _aa.LEDGER_ENV_TOKEN_RE.search(v) for v in (entry_val, entry_norm)):
+    entry_views = (entry_val, _strip_md_fixed(entry_val), " ".join(raw_entry_parts), _strip_md_fixed(" ".join(raw_entry_parts)))
+    _check_forbidden_roots(entry_views, eff_roots, f"--report ENTRYPOINT must be a public user surface, not a repository/worktree/ledger path: {entry_val!r}")
+    if any(_aa.LEDGER_DIR_TOKEN_RE.search(v) or _aa.LEDGER_ENV_TOKEN_RE.search(v) for v in entry_views[:2]):
         fail(f"--report ENTRYPOINT must not reference LEDGER_DIR or '.agent-ledgers': {entry_val!r}")
     if not ev_val or _STRICT_EMPTY_NA_RE.match(ev_val):
         fail(f"--report requires concrete non-empty EVIDENCE (got {ev_val!r}): {rep}")
@@ -381,18 +428,47 @@ def validate_human_e2e_report(raw_report, forbidden_roots, expected_journey_id, 
         fail(f"--report requires non-empty NOT_CHECKED (got {nc!r}): {rep}")
     if not chain_steps:
         fail(f"--report CHAIN section must contain >=1 numbered action->observed step (e.g. '1. [Action] ... -> [Observed] ...'): {rep}")
-    for idx, (step_no, step_body) in enumerate(chain_steps, 1):
+    for idx, (step_no, step_body, raw_body) in enumerate(chain_steps, 1):
         if step_no != idx:
             fail(f"--report CHAIN steps must be contiguous starting at 1 (expected {idx}, got {step_no}): {rep}")
-        sep = "->" if "->" in step_body else ("→" if "→" in step_body else "")
-        if not sep:
+        left, right, used_obs = _split_chain_step(step_body)
+        if left == "AMBIGUOUS":
+            fail(f"--report CHAIN step {idx} has ambiguous multiple '->' or '[Observed]' markers; use a single '-> [Observed]' separator: {step_body!r}")
+        if left is None:
             fail(f"--report CHAIN step {idx} must pair action and observation with '->': {step_body!r}")
-        left, _, right = step_body.partition(sep)
         a_side, o_side = _CHAIN_TAG_RE.sub("", left.strip()).strip(), _CHAIN_TAG_RE.sub("", right.strip()).strip()
         if not a_side or not o_side or _STRICT_EMPTY_NA_RE.match(a_side) or _STRICT_EMPTY_NA_RE.match(o_side):
             fail(f"--report CHAIN step {idx} requires concrete action and observation (no empty/N/A/placeholder sides): {step_body!r}")
+        raw_left, _, _ = _split_chain_step(raw_body, obs_only=used_obs)
+        raw_src = raw_body if raw_left in (None, "AMBIGUOUS") else raw_left
+        raw_a = _CHAIN_TAG_RE.sub("", raw_src.strip()).strip()
+        _check_forbidden_roots((a_side, _strip_md_fixed(a_side), raw_a, _strip_md_fixed(raw_a)), eff_roots, f"--report CHAIN step {idx} action must not directly invoke repository/worktree/ledger paths: {a_side!r}")
     return {
         "verdict": verdict, "surface": surface, "entrypoint": entry_val, "build_or_env": benv,
         "readback": rb, "evidence": ev_val, "last_step": chain_steps[-1][1],
         "steps_count": len(chain_steps), "report_sha256": sha256_bytes(raw_bytes), "real_path": real_rep,
     }
+
+
+def _check_forbidden_roots(views, eff_roots, err_msg):
+    for root in eff_roots:
+        if root and any(contains_path_alias(v, _aa.path_aliases(root)) for v in views if v):
+            fail(err_msg)
+
+
+def _split_chain_step(body, obs_only=False):
+    obs_ms = list(_OBS_ARROW_RE.finditer(body))
+    if len(obs_ms) == 1:
+        m = obs_ms[0]
+        return body[:m.start()], body[m.end():], True
+    if len(obs_ms) > 1:
+        return "AMBIGUOUS", None, True
+    if obs_only:
+        return None, None, False
+    any_ms = list(_ANY_ARROW_RE.finditer(body))
+    if len(any_ms) == 1:
+        m = any_ms[0]
+        return body[:m.start()], body[m.end():], False
+    if len(any_ms) > 1:
+        return "AMBIGUOUS", None, False
+    return None, None, False

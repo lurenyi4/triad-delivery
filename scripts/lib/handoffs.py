@@ -172,7 +172,7 @@ def sanitize_evidence_text(text, ledger_dir="", full_isolation=False):
     out = LEDGER_STATE_RE.sub("<REDACTED_STATE>", out)
     out = LEDGER_SUBDIR_STATE_RE.sub("<REDACTED_STATE>", out)
     out = LEDGER_ENV_RE.sub("<REDACTED_LEDGER>", out)
-    for alias in sorted(_path_aliases(ledger_dir), key=len, reverse=True):
+    for alias in sorted(_aa.path_aliases(ledger_dir), key=len, reverse=True):
         out = re.sub(re.escape(alias) + r"(?:[/\\][^\s`\"')]+)?", "<REDACTED_LEDGER>", out, flags=re.I)
     out = LEDGER_SUBPATH_RE.sub("<REDACTED_LEDGER>", out)
     out = LEDGER_DIR_TOKEN_RE.sub("<REDACTED_LEDGER>", out)
@@ -224,7 +224,7 @@ def validate_goal_ref(goal_ref, ledger_dir="", worktree_dir=""):
     if not g:
         return []
     errs = []
-    g_norm = _aa.strip_md_inline(_aa.mask_worktree_aliases(g, _path_aliases(worktree_dir)))
+    g_norm = _aa.strip_md_inline(_aa.mask_worktree_aliases(g, set(_aa.path_aliases(worktree_dir))))
     if FILL_MARKER_RE.search(g):
         errs.append("--goal must not contain '<!-- FILL: ... -->' markers")
     errs.extend(_scan_controller_leaks(g, g_norm, ledger_dir, worktree_dir, goal_mode=True))
@@ -256,12 +256,20 @@ def _repo_mode_line(repo_mode):
     return "- **Repo Mode**: `brownfield` (existing/production repository — prioritize minimal-change & safe ablation to protect live production behavior; still evaluate the greenfield from-scratch ideal and recommend adopting it when long-term debt/root-cause payoff clearly outweighs blast radius and migration risk)\n"
 
 
-def render_full_handoff(stage, worktree_dir, master_base_sha="", diff_patch_path="", evidence_summary_path="", goal_ref="", repo_mode="brownfield"):
+def render_full_handoff(
+    stage, worktree_dir, master_base_sha="", diff_patch_path="", evidence_summary_path="",
+    goal_ref="", repo_mode="brownfield", e2e_commands=(),
+):
     if stage not in ("INITIAL_FULL", "STAGE_2_FULL"):
         raise ValueError(f"invalid full review stage: {stage}")
     goal_clean = (goal_ref or "").strip()
     goal_line = f"- **Ultimate Goal**: {goal_clean}\n" if goal_clean else ""
     mode_line = _repo_mode_line(repo_mode)
+    cmds = [str(c).strip() for c in (e2e_commands or ()) if str(c).strip()]
+    e2e_cmd_block = (
+        "- **Recorded E2E Command(s)** *(command strings only; status, exit codes, and outputs intentionally withheld)*:\n"
+        + ("".join(f"  - `{c}`\n" for c in cmds) if cmds else "  - (none recorded)\n")
+    )
     spec_item = (
         "  3. **Goal & Missing Receipts**: Evaluate the implementation and artifacts directly against the **Ultimate Goal** above and neutral AI-Ready workspace docs. No prior-round findings, `Out of Scope` essay, or verification receipt is provided by design; do NOT treat missing receipts as bugs and explicitly record unverified runtime behavior in `Not checked:`."
         if goal_clean else
@@ -271,13 +279,13 @@ def render_full_handoff(stage, worktree_dir, master_base_sha="", diff_patch_path
 > **ROLE: READ_ONLY_REVIEWER_SUBAGENT (Non-Controller)**: Fresh unanchored static code reviewer. Complete review personally (0 subagents). Do NOT modify files, run builds/tests, perform network access/remote fetches, write artifacts, or load external workflow skills. Local read-only inspection commands (`git status -uall`, `git branch`, `git log`, `git merge-base`, `git diff`, `git show`, `rg`, `ls`, etc.) inside `repo` are allowed.
 
 - **Target**: `stage={stage}` | `repo={worktree_dir}`
-{goal_line}{mode_line}- **Self-Discovery & Anti-Anchoring Protocol** *(do NOT wait for external diff/spec inputs)*:
+{goal_line}{mode_line}{e2e_cmd_block}- **Self-Discovery & Anti-Anchoring Protocol** *(do NOT wait for external diff/spec inputs)*:
   1. **Discover scope yourself**: Inspect `repo` state locally (`git status -uall`, current branch, `git worktree list`, recent commits, default base branch such as `origin/HEAD`, `main`, or `master`). Review the full pending change surface (staged, unstaged, untracked files, and branch commits relative to the resolved base) plus affected callers and sibling paths. State the exact resolved branch, base ref, and scope in your opening line. If there is no pending diff (e.g., clean default branch) or multiple candidate bases exist, say so explicitly and review the repository statically rather than returning empty.
   2. **Strict anti-anchoring**: Do NOT read prior review reports, defect ledgers, handoff notes, PR comment dumps, focused-review outputs, or temporary audit artifacts inside or outside the repo (unless production code itself depends on them). Ground your review solely in source code, tests, build/lint configs, and official repository docs (e.g., `README`, `AGENTS.md`, `docs/adr/`).
 {spec_item}
 - **Review Focus** *(sweep all sibling paths — create/update/start/stop/empty/rollback — in ONE pass)*:
   1. **Correctness & Contracts**: Check changes against actual repo specs/docs/contracts (not just internal consistency with the diff) and verify callers outside the diff when signatures/returns/errors/semantics change; check shared root cause, concurrency/crash-recovery/`liveness`/deadlock, permissions, and clear performance regressions.
-  2. **Empirical Test Integrity & E2E Boundary**: Inspect tests covering the changed/audited paths; flag `[major]` on coarse single-test illusions, weakened assertions, `vacuously true` assertions, or fake E2E tests in the repo that call internal APIs bypassing public user surfaces, seed mid-journey state, mock critical transitions, or mislabel unit-only test suites as E2E entrypoints. E2E tests follow one-command sequential core normal flows under a stable environment and complement unit tests (unit tests cover pure logic/edge/error paths; E2E covers core end-to-end flows); NEVER write tests for test scripts themselves. Do NOT block on absent extreme-edge/env-drift/rare-timing E2E cases or absent meta-tests for test scripts (still block on missing core-business unit tests or vacuous/broken/spoofed core E2E assertions). Do not speculate a runtime failure already falsified by static invariants or repo evidence.
+  2. **Empirical Test Integrity & E2E Boundary**: Inspect tests covering the changed/audited paths; flag `[major]` on coarse single-test illusions, weakened assertions, `vacuously true` assertions, or fake E2E tests in the repo that call internal APIs bypassing public user surfaces, seed mid-journey state, mock critical transitions, or mislabel unit-only test suites as E2E entrypoints. If `Recorded E2E Command(s)` are listed above, audit those command targets statically and flag `[major]` if they run no-ops (e.g. `true` / `python -c pass`), unit-only suites, or scripts bypassing public user surfaces. E2E tests follow one-command sequential core normal flows under a stable environment and complement unit tests (unit tests cover pure logic/edge/error paths; E2E covers core end-to-end flows); NEVER write tests for test scripts themselves. Do NOT block on absent extreme-edge/env-drift/rare-timing E2E cases or absent meta-tests for test scripts (still block on missing core-business unit tests or vacuous/broken/spoofed core E2E assertions). Do not speculate a runtime failure already falsified by static invariants or repo evidence.
   3. **Structural Guardrails & Independent `/no-comments`**: Flag banned platform primitives, custom infra duplicating platform components, unbounded shared state, copied anti-patterns, unapproved shortcuts, or ratchet breaches defined in repo rules/ADRs. Cap comment cleanup (`/no-comments`), minor wrapper simplifications, and opportunistic L1-type suggestions at `[minor]`/`[nit]` (non-blocking) unless they hide a real bug or invariant violation.
   4. **Signal Discipline**: Block (`[critical]`/`[major]`) ONLY on realistic defects, contract/invariant breaks, or explicit repo-banned guardrail violations. For diff-scoped reviews, mark untouched legacy issues `[pre-existing]` (or `[pre-existing] [critical]`/`[pre-existing] [major]` for real core-path P0/P1 legacy defects; non-blocking so the controller decides). Downgrade speculative concerns lacking a static source call-chain repro (or theoretical micro-races) to `[nit]` or omit them.
 - **Output Language**: Write all findings, explanations, scope line, and `Not checked:` text in **Simplified Chinese**. Keep only validator-required English protocol tokens (`[critical]`, `[major]`, `[minor]`, `[nit]`, `[pre-existing]`, `No issues found.`, `Not checked:`, `VERDICT: APPROVED`, `VERDICT: CHANGES_REQUIRED`).
@@ -394,15 +402,11 @@ def _first_heading(text):
     return ""
 
 
-def _path_aliases(raw_path):
-    return set(_aa.path_aliases(raw_path))
-
-
 def _contains_path_token(text, raw_path):
     if not raw_path:
         return False
     text_low = text.lower()
-    for cand in _path_aliases(raw_path):
+    for cand in set(_aa.path_aliases(raw_path)):
         if cand.lower() in text_low:
             return True
     return False
@@ -438,7 +442,7 @@ def scan_handoff(path, kind, ledger_dir="", worktree_dir="", forbidden_paths=())
     if not text.strip():
         return [f"handoff file is empty: {path}"]
 
-    text_m = _aa.mask_worktree_aliases(text, _path_aliases(worktree_dir))
+    text_m = _aa.mask_worktree_aliases(text, set(_aa.path_aliases(worktree_dir)))
     norm_m = _aa.strip_md_inline(text_m)
     errors = []
     if FILL_MARKER_RE.search(text):

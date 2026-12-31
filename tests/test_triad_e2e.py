@@ -33,6 +33,7 @@ from test_v3_qa import run_v3_qa_tests
 from test_v31_goal_first import run_v31_goal_first_tests
 from test_v32_ext_gate import run_v32_ext_gate_tests
 from test_v33_human_e2e import run_v33_human_e2e_tests
+from test_v34_human_e2e_hardening import run_v34_human_e2e_hardening_tests
 from test_win_compat import run_win_compat_tests
 
 
@@ -224,6 +225,7 @@ def run_e2e():
         run_v31_goal_first_tests(tmp_root)
         run_v32_ext_gate_tests(tmp_root)
         run_v33_human_e2e_tests(tmp_root)
+        run_v34_human_e2e_hardening_tests(tmp_root)
 
         r_init = run([TRIAD, "init", repo, "smoke-v22", "--tier", "standard", "--json"], env={"TRIAD_LEDGER_FILE": ext_ledger_file})
         assert_eq(r_init.returncode, 0, f"triad init succeeds (stderr={r_init.stderr.strip()})")
@@ -401,6 +403,7 @@ def run_e2e():
         st_rst = json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)
         assert_eq(st_rst["PRE_FIX_TREE"], "", "Controlled Reset clears stale PRE_FIX_TREE")
         assert_eq(st_rst["INPUT_FOCUSED_DIR"], "", "Controlled Reset clears stale INPUT_FOCUSED_DIR")
+        assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "rst-unit", "--", *TRUE_CMD]).returncode, 0, "Reset verify unit")
         assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "rst-ok", "--", *TRUE_CMD]).returncode, 0, "Reset verify --e2e")
         assert_eq(run([TRIAD, "post-build", "--ledger", ledger]).returncode, 0, "Reset post-build")
         p_rst = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--json"]).stdout)

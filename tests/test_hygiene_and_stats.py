@@ -163,7 +163,7 @@ def run_ledger_and_stats_tests(ledger, ext_ledger_file):
         [
             TRIAD, "record-ledger", "--ledger-file", ext_ledger_file,
             "--caught", "neon_full=1,codex_full=1,codex_foc=0", "--rejected", "1",
-            "--verify-artifact", "unit+cli",
+            "--verify-artifact", "unit+e2e",
             "--defects", "primary-read-after-write,innodb-lock-order,innodb-lock-order",
             "--refs-opened", "principles,principles,guardrails",
             "--weeds-encoded", "1", "--escaped", "no",
@@ -173,7 +173,7 @@ def run_ledger_and_stats_tests(ledger, ext_ledger_file):
     )
     assert_eq(r_row1.returncode, 0, f"record-ledger row 1 auto-derives VERIFIED & cr_rounds (stderr={r_row1.stderr.strip()})")
     row1_out = json.loads(r_row1.stdout)
-    assert_eq(row1_out["VERIFY_STATUS"], "VERIFIED", "row 1 derived VERIFY_STATUS == VERIFIED")
+    assert_eq((row1_out["VERIFY_STATUS"], row1_out["VERIFY_ARTIFACT"]), ("VERIFIED", "unit+e2e+human-e2e:waived"), "row 1 derived VERIFIED and canonical waived artifact")
     assert_eq(row1_out["CR_ROUNDS"], 4, "row 1 derived CR_ROUNDS == 4 from prepared_rounds")
     assert_eq(row1_out["CR_SEATS"], "unknown", "row 1 emitted CR_SEATS == unknown when omitted")
     with open(ext_ledger_file, encoding="utf-8") as fh:

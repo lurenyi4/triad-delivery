@@ -92,13 +92,13 @@ def _test_qa_discovery_and_evidence_unit(triad_mod, tmp_root):
         kept = tr_mod.load_receipts(ev_tmp)
         assert_true(not any(r["name"] == "unit" for r in kept), "invalidate_receipts_for_tree drops non-qa receipt")
         assert_eq(sum(1 for r in kept if r.get("kind") == "qa"), 2, "invalidate_receipts_for_tree preserves all qa history")
-        _, bad_t1, st_t1 = tr_mod.classify_receipts(ev_tmp, t1, stage="final", pre_build_gen=2, qa_required=True)
+        _, bad_t1, st_t1, _, _ = tr_mod.classify_receipts_detail(ev_tmp, t1, stage="final", pre_build_gen=2, qa_required=True)
         assert_eq(st_t1, "INCONCLUSIVE", "cross-gen qa NOT_VERIFIED on same tree blocks later gen VERIFIED")
         assert_eq(len(bad_t1), 1, "cross-gen qa NOT_VERIFIED is reported in bad receipts")
-        _, _, st_t2 = tr_mod.classify_receipts(ev_tmp, t2, stage="final", pre_build_gen=2, qa_required=False, human_e2e_waived=True)
+        _, _, st_t2, _, _ = tr_mod.classify_receipts_detail(ev_tmp, t2, stage="final", pre_build_gen=2, qa_required=False, human_e2e_waived=True)
         assert_eq(st_t2, "PENDING", "qa receipt history enforces qa obligation even if state flag is False")
         tr_mod.save_receipts(ev_tmp, [{"name": "e2e", "kind": "e2e", "tree": t2, "pre_build_gen": 2, "status": "VERIFIED", "mode": "command", "exit_code": 0}])
-        _, _, st_t2_no_qa = tr_mod.classify_receipts(ev_tmp, t2, stage="final", pre_build_gen=2, qa_required=False, human_e2e_waived=True)
+        _, _, st_t2_no_qa, _, _ = tr_mod.classify_receipts_detail(ev_tmp, t2, stage="final", pre_build_gen=2, qa_required=False, human_e2e_waived=True)
         assert_eq(st_t2_no_qa, "VERIFIED", "without qa history t2 derives VERIFIED (proving prior PENDING check is non-vacuous)")
 
 

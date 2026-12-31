@@ -117,8 +117,8 @@ def _test_human_e2e_unit_and_cr_anti_spoofing(tmp_root):
         {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000002", "surface": "cli", "status": "DISPATCHED"},
         {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000001", "surface": "browser", "status": "INCONCLUSIVE"},
         {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000002", "surface": "cli", "status": "INCONCLUSIVE"},
-        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000003", "surface": "cli", "status": "DISPATCHED"},
-        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000003", "surface": "cli", "status": "VERIFIED"},
+        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000003", "retest_of": "he2e-000000000002", "surface": "cli", "status": "DISPATCHED"},
+        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000003", "retest_of": "he2e-000000000002", "surface": "cli", "status": "VERIFIED"},
     ]
     he_cross = tr_mod.evaluate_human_e2e(inc_items, t_inc, ro_fp="fp1")
     assert_eq(he_cross["unresolved_inconclusive"]["journey_id"], "he2e-000000000001", "cli VERIFIED retry never clears unresolved browser INCONCLUSIVE")
@@ -128,13 +128,17 @@ def _test_human_e2e_unit_and_cr_anti_spoofing(tmp_root):
     ]
     assert_eq(tr_mod.evaluate_human_e2e(inc_ms, t_inc, ro_fp="fp1")["unresolved_inconclusive"]["journey_id"], "he2e-000000000001", "default multi-surface VERIFIED never wildcard-clears browser INCONCLUSIVE")
     he_t2_inc = tr_mod.evaluate_human_e2e(inc_items, t_inc2, ro_fp="fp2")
-    assert_eq([r["journey_id"] for r in he_t2_inc["unmet_obligations"]], ["he2e-000000000001"], "unresolved INCONCLUSIVE on T1 stays sticky at task level on new tree T2")
+    assert_eq([r["journey_id"] for r in he_t2_inc["unmet_obligations"]], ["he2e-000000000001", "he2e-000000000002"], "prior INCONCLUSIVE obligations on T1 stay sticky on new tree T2 until verified on final candidate")
     inc_items.extend([
-        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000004", "surface": "browser", "status": "DISPATCHED"},
-        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000004", "surface": "browser", "status": "VERIFIED"},
+        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000004", "retest_of": "he2e-000000000001", "surface": "browser", "status": "DISPATCHED"},
+        {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-000000000004", "retest_of": "he2e-000000000001", "surface": "browser", "status": "VERIFIED"},
     ])
     he_regoal = tr_mod.evaluate_human_e2e(inc_items, t_inc, ro_fp="fp2")
-    assert_eq((he_regoal["unresolved_inconclusive"], he_regoal["unmet_obligations"], he_regoal["verified"]), (None, [], []), "resolved INCONCLUSIVE stays closed across ro_fp refresh without leaking old VERIFIED")
+    assert_eq(
+        ([r["journey_id"] for r in he_regoal["unmet_obligations"]], he_regoal["verified"]),
+        (["he2e-000000000001", "he2e-000000000002"], []),
+        "prior INCONCLUSIVE obligations stay required on new candidate ro_fp until verified on final epoch",
+    )
 
     par_sib = [
         {"kind": "human_e2e", "tree": t_inc, "ro_fp": "fp1", "journey_id": "he2e-aaaaaaaaaaa1", "surface": "browser", "status": "DISPATCHED"},
@@ -320,9 +324,9 @@ def _test_human_e2e_cli_lifecycle_and_gates(tmp_root):
     assert_true(r_inc_bypass.returncode == 2 and "INCONCLUSIVE" in r_inc_bypass.stderr, "same-tree prepare-cr refresh CANNOT erase unresolved INCONCLUSIVE into --skip-human-e2e")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["HUMAN_E2E_STATUS"], "INCONCLUSIVE", "status preserves INCONCLUSIVE across same-tree ro_fp refresh")
 
-    h2 = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--surface", "browser", "--outcome", "User submits order", "--entry", "https://portal.example.test", "--json"]).stdout)
+    h2 = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--retest", jid1, "--json"]).stdout)
     jid2 = h2["JOURNEY_ID"]
-    assert_true(jid2 != jid1, "fresh prepare-human-e2e issues distinct JOURNEY_ID")
+    assert_true(jid2 != jid1 and h2.get("RETEST_OF") == jid1, "fresh prepare-human-e2e --retest issues distinct JOURNEY_ID with lineage")
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["HUMAN_E2E_STATUS"], f"DISPATCHED:{jid2}", "retry dispatch after INCONCLUSIVE surfaces DISPATCHED in status")
     open(h2["REPORT_PATH"], "w", encoding="utf-8", newline="\n").write(
         f"REPORT_SCHEMA: human-e2e/v1\nJOURNEY_ID: {jid2}\nSURFACE: browser\nENTRYPOINT: https://portal.example.test\n"
@@ -346,6 +350,7 @@ def _test_human_e2e_cli_lifecycle_and_gates(tmp_root):
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", ledger, "--from-reviewed"]).returncode, 0, "R2 snapshot-pre-fix after Human-E2E bug")
     open(os.path.join(wt, "app.py"), "a", encoding="utf-8", newline="\n").write("FIXED = 1\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", ledger]).returncode, 0, "R2 pre-build")
+    assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--name", "unit-r2", "--", *TRUE_CMD]).returncode, 0, "R2 unit-r2")
     assert_eq(run([TRIAD, "verify", "--ledger", ledger, "--e2e", "--name", "core-e2e", "--", *TRUE_CMD]).returncode, 0, "R2 core-e2e")
     p2 = json.loads(run([TRIAD, "prepare-cr", "--ledger", ledger, "--scope", "dual", "--json"]).stdout)
     t2 = p2["REVIEWED_TREE"]
@@ -358,7 +363,7 @@ def _test_human_e2e_cli_lifecycle_and_gates(tmp_root):
     r_stale_t1 = run([TRIAD, "record-human-e2e", "--ledger", ledger, "--tree", t1])
     assert_true(r_stale_t1.returncode == 2 and "does not match current frozen REVIEWED_TREE" in r_stale_t1.stderr, "stale T1 --tree rejected on frozen T2")
 
-    h4 = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--surface", "browser", "--outcome", "User submits order and sees persisted row", "--entry", "https://portal.example.test", "--json"]).stdout)
+    h4 = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--retest", jid2, "--json"]).stdout)
     write_human_e2e_report(h4["REPORT_PATH"], h4["JOURNEY_ID"], verdict="VERIFIED", surface="browser")
     assert_eq(run([TRIAD, "record-human-e2e", "--ledger", ledger, "--tree", t2]).returncode, 0, "R2 record-human-e2e VERIFIED on T2")
 
@@ -366,11 +371,11 @@ def _test_human_e2e_cli_lifecycle_and_gates(tmp_root):
     fill_slots(p2_regoal["HANDOFF_FOCUSED"], "HE1: fixed")
     assert_eq(run([TRIAD, "check-handoff", "--ledger", ledger]).returncode, 0, "regoal check-handoff")
     assert_eq(run([TRIAD, "verify-ro", "--ledger", ledger]).returncode, 0, "regoal verify-ro")
-    assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["HUMAN_E2E_STATUS"], "PENDING", "prepare-cr --goal refreshes ro_fp and resets HUMAN_E2E_STATUS to PENDING")
+    assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["HUMAN_E2E_STATUS"], "RETEST_REQUIRED:browser", "prepare-cr --goal refreshes ro_fp and requires final-epoch retest of prior NOT_VERIFIED obligation")
     r_regoal_blk = run([TRIAD, "commit", "--ledger", ledger, "-m", "feat: stale he2e after regoal", "--skip-external-review", "--skip-reason", "test"])
     assert_eq(r_regoal_blk.returncode, 2, "prepare-cr --goal invalidates prior Human-E2E VERIFIED via ro_fp binding")
 
-    h5 = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--surface", "browser", "--outcome", "User submits order and sees persisted row", "--entry", "https://portal.example.test", "--json"]).stdout)
+    h5 = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--retest", h4["JOURNEY_ID"], "--json"]).stdout)
     h6 = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", ledger, "--surface", "cli", "--outcome", "Second surface CLI readback", "--entry", "portal-cli list", "--json"]).stdout)
     assert_eq(json.loads(run([TRIAD, "status", "--ledger", ledger, "--json"]).stdout)["HUMAN_E2E_STATUS"], f"DISPATCHED:{h5['JOURNEY_ID']},{h6['JOURNEY_ID']}", "parallel multi-surface dispatches are both tracked in status")
     r_ambig = run([TRIAD, "record-human-e2e", "--ledger", ledger, "--tree", t2])
@@ -410,7 +415,7 @@ def _test_human_e2e_cli_lifecycle_and_gates(tmp_root):
     c_w = json.loads(run([TRIAD, "commit", "--ledger", lw, "-m", "docs: explicit waiver", *SKIP_BOTH, "--json"]).stdout)
     assert_eq(c_w["HUMAN_E2E_GATE"]["skipped"], True, "explicit --skip-human-e2e clears non-interactive commit")
     r_lw = json.loads(run([TRIAD, "record-ledger", "--ledger", lw, "--ledger-file", ext_tsv, "--json"]).stdout)
-    assert_eq(r_lw["VERIFY_STATUS"], "VERIFIED", "record-ledger honors committed --skip-human-e2e waiver on untainted tree")
+    assert_eq((r_lw["VERIFY_STATUS"], r_lw["VERIFY_ARTIFACT"]), ("VERIFIED", "unit+e2e:waived+human-e2e:waived"), "record-ledger derives honest waived artifact on --skip-human-e2e + --allow-no-e2e")
     assert_eq(run([TRIAD, "cleanup", "--ledger", lw, "--bind-branch", "feat/v33-waived-ok"]).returncode, 0, "cleanup waived worktree")
 
     init_nv = json.loads(run([TRIAD, "init", repo, "v33-anv", "--goal", "Allow-no-verify isolation", "--json"], env={"TRIAD_LEDGER_FILE": ext_tsv}).stdout)
@@ -432,12 +437,13 @@ def _test_human_e2e_cli_lifecycle_and_gates(tmp_root):
     write_human_e2e_report(h_nv2["REPORT_PATH"], h_nv2["JOURNEY_ID"], verdict="VERIFIED", surface="cli")
     assert_eq(run([TRIAD, "record-human-e2e", "--ledger", lnv, "--tree", p_nv1["REVIEWED_TREE"]]).returncode, 0, "anv record human-e2e VERIFIED after RO smoke")
     assert_eq(run([TRIAD, "commit", "--ledger", lnv, "--dry-run", "-m", "feat: allow-no-verify + ro-smoke + human-e2e", "--skip-external-review", "--skip-reason", "test"]).returncode, 0, "allow-no-verify + frozen RO check + Human-E2E VERIFIED does not deadlock commit")
-    assert_eq(run([TRIAD, "verify", "--ledger", lnv, "--e2e", "--name", "e2e-ok", "--", *TRUE_CMD]).returncode, 0, "anv frozen RO e2e receipt before same-tree prepare-cr test")
     h_open = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", lnv, "--surface", "cli", "--outcome", "Unclosed dispatch", "--entry", "demo-cli", "--json"]).stdout)
-    assert_eq(run([TRIAD, "prepare-cr", "--ledger", lnv, "--scope", "full"]).returncode, 0, "same-tree prepare-cr after unclosed dispatch")
-    assert_eq(run([TRIAD, "verify-ro", "--ledger", lnv]).returncode, 0, "verify-ro after same-tree prepare-cr on unclosed dispatch")
-    r_open_skip = run([TRIAD, "commit", "--ledger", lnv, "--dry-run", "-m", "feat: bypass open dispatch via prepare-cr", *SKIP_BOTH])
-    assert_true(r_open_skip.returncode == 2 and h_open["JOURNEY_ID"] in r_open_skip.stderr and "forbids --skip-human-e2e" in r_open_skip.stderr, "same-tree prepare-cr CANNOT erase unclosed Human-E2E dispatch into --skip-human-e2e")
+    r_open_pb = run([TRIAD, "post-build", "--ledger", lnv, "--allow-no-verify"])
+    assert_true(r_open_pb.returncode == 2 and h_open["JOURNEY_ID"] in r_open_pb.stderr, "same-tree post-build refuses to orphan an active open Human-E2E dispatch")
+    r_open_cr = run([TRIAD, "prepare-cr", "--ledger", lnv, "--scope", "full", "--allow-no-e2e"])
+    assert_true(r_open_cr.returncode == 2 and h_open["JOURNEY_ID"] in r_open_cr.stderr, "same-tree prepare-cr refuses to orphan an active open Human-E2E dispatch")
+    r_open_e2e = run([TRIAD, "verify", "--ledger", lnv, "--e2e", "--name", "e2e-open", "--", *TRUE_CMD])
+    assert_true(r_open_e2e.returncode == 2 and h_open["JOURNEY_ID"] in r_open_e2e.stderr, "post-CR verify --e2e refuses while an active open Human-E2E dispatch exists")
     assert_eq(run([TRIAD, "snapshot-pre-fix", "--ledger", lnv, "--from-reviewed"]).returncode, 0, "snapshot-pre-fix to new tree while prior dispatch unclosed")
     open(os.path.join(wtnv, "app.py"), "a", encoding="utf-8").write("NV2 = 2\n")
     assert_eq(run([TRIAD, "pre-build", "--ledger", lnv]).returncode, 0, "anv R2 pre-build")
@@ -448,8 +454,8 @@ def _test_human_e2e_cli_lifecycle_and_gates(tmp_root):
     st_xt = json.loads(run([TRIAD, "status", "--ledger", lnv, "--json"]).stdout)
     assert_eq((st_xt["HUMAN_E2E_STATUS"], st_xt["HUMAN_E2E_REQUIRED"]), ("RETEST_REQUIRED:cli", True), "status surfaces RETEST_REQUIRED and HUMAN_E2E_REQUIRED=True across trees")
     r_xt_skip = run([TRIAD, "commit", "--ledger", lnv, "--dry-run", "-m", "feat: bypass unclosed dispatch via new tree", *SKIP_BOTH])
-    assert_true(r_xt_skip.returncode == 2 and h_open["JOURNEY_ID"] in r_xt_skip.stderr and "forbids --skip-human-e2e" in r_xt_skip.stderr, "1-byte edit to new tree CANNOT erase unclosed Human-E2E dispatch into --skip-human-e2e")
-    h_close = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", lnv, "--surface", "cli", "--outcome", "Fresh close on new tree", "--entry", "demo-cli", "--json"]).stdout)
+    assert_true(r_xt_skip.returncode == 2 and h_open["JOURNEY_ID"] in r_xt_skip.stderr and "--skip-human-e2e is forbidden" in r_xt_skip.stderr, "1-byte edit to new tree CANNOT erase unclosed Human-E2E dispatch into --skip-human-e2e")
+    h_close = json.loads(run([TRIAD, "prepare-human-e2e", "--ledger", lnv, "--retest", h_open["JOURNEY_ID"], "--json"]).stdout)
     write_human_e2e_report(h_close["REPORT_PATH"], h_close["JOURNEY_ID"], verdict="VERIFIED", surface="cli")
     assert_eq(run([TRIAD, "record-human-e2e", "--ledger", lnv, "--tree", p_nv2["REVIEWED_TREE"]]).returncode, 0, "fresh VERIFIED closes new tree after cross-tree unclosed dispatch")
     assert_eq(run([TRIAD, "commit", "--ledger", lnv, "--dry-run", "-m", "feat: closed on new tree", "--skip-external-review", "--skip-reason", "test"]).returncode, 0, "fresh VERIFIED on new tree clears commit after cross-tree unclosed dispatch")
